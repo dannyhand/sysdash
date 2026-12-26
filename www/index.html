@@ -4,6 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Server dashboard</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232a78d6'/%3E%3Cpath d='M2.5 9h2.5l2-5 2.5 8 1.5-3h2.5' fill='none' stroke='%23fff' stroke-width='1.5' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+<script>
+// Pick the theme before anything is painted, so the page never flashes the wrong one.
+(function () {
+  let theme = null;
+  try { theme = localStorage.getItem("sysdash-theme"); } catch (e) {}
+  document.documentElement.dataset.theme = theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+})();
+</script>
 <style>
 :root {
   color-scheme: light;
@@ -21,18 +30,6 @@
   --tm-other: #a9a8a2; --tm-dir: #8d8c86; --tm-free: #d7d6d0; --tm-unacc: #c3c2bb;
   --ok: #1d8f3a; --bad: #c62f2f;
 }
-@media (prefers-color-scheme: dark) {
-  :root:where(:not([data-theme="light"])) {
-    color-scheme: dark;
-    --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #242422; --surface-3: #2e2e2b;
-    --border: #353532; --grid: #2a2a28;
-    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
-    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500;
-    --series-5: #d55181; --series-6: #0ca30c; --series-7: #9085e9; --series-8: #e66767;
-    --tm-other: #6d6c66; --tm-dir: #85847d; --tm-free: #3a3a37; --tm-unacc: #4a4a46;
-    --ok: #3fbf5f; --bad: #e66767;
-  }
-}
 :root[data-theme="dark"] {
   color-scheme: dark;
   --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #242422; --surface-3: #2e2e2b;
@@ -45,6 +42,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; background: var(--surface-0); color: var(--text-primary);
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif; }
 .num { font-variant-numeric: tabular-nums; }
@@ -71,16 +69,18 @@ header .meta { color: var(--text-secondary); font-size: 13px; }
 .btn:disabled { opacity: .55; cursor: default; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
-.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  display: flex; flex-direction: column; }
 .tile .label { color: var(--text-secondary); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 .tile .value { font-size: 26px; font-weight: 650; margin-top: 2px; white-space: nowrap; }
-.tile .value small { font-size: 14px; font-weight: 500; color: var(--text-secondary); }
-.tile .sub { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
-.meter { height: 6px; border-radius: 3px; background: var(--surface-3); margin-top: 8px; overflow: hidden; }
+.tile .value.two { font-size: 19px; line-height: 1.35; }
+.tile .sub { color: var(--text-secondary); font-size: 12px; margin: 2px 0 8px; }
+.meter { height: 6px; border-radius: 3px; background: var(--surface-3); margin-top: auto; overflow: hidden; }
 .meter > i { display: block; height: 100%; width: 0; background: var(--series-1); border-radius: 3px; transition: width .4s; }
+.meter > i.warn { background: var(--bad); }
 
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 10px; margin-bottom: 12px; }
-@media (max-width: 480px) { .charts { grid-template-columns: 1fr; } .wrap { padding: 10px; } .tile .value { font-size: 22px; } .cbox { height: 150px; } }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 10px; margin-bottom: 12px; }
+.charts .card:last-child { grid-column: 1 / -1; }  /* the odd one out fills its row */
 .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px 8px; min-width: 0; }
 .card h2 { font-size: 14px; margin: 0; font-weight: 600; }
 .chead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 6px; }
@@ -89,24 +89,26 @@ header .meta { color: var(--text-secondary); font-size: 13px; }
 .legend b { color: var(--text-primary); font-weight: 600; }
 .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }
 .cbox { position: relative; height: 170px; touch-action: pan-y; }
+@media (max-width: 480px) { .wrap { padding: 10px; } .tile .value { font-size: 22px; } .tile .value.two { font-size: 17px; } .cbox { height: 150px; } }
 .cbox canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   color: var(--text-muted); font-size: 13px; pointer-events: none; }
-.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+.tip { position: absolute; top: 4px; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.18);
-  white-space: nowrap; z-index: 5; display: none; }
-.tip .tt { color: var(--text-secondary); margin-bottom: 3px; }
-.tip .row { display: flex; align-items: center; gap: 6px; }
+  white-space: nowrap; z-index: 5; }
+.tip .tt { color: var(--text-secondary); }
+.tip .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+.tip .row span { color: var(--text-secondary); }
 .tip .row b { margin-left: auto; padding-left: 10px; font-weight: 600; }
 
 .tmcard { padding-bottom: 12px; }
 .tmbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 8px; }
 .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 13px; }
-.crumbs a { color: var(--series-1); cursor: pointer; text-decoration: none; padding: 1px 3px; border-radius: 4px; }
-.crumbs a:hover { background: var(--surface-2); }
+.crumbs button { border: 0; background: none; font: inherit; color: var(--series-1); cursor: pointer; padding: 1px 3px; border-radius: 4px; }
+.crumbs button:hover { background: var(--surface-2); }
 .crumbs .sep { color: var(--text-muted); }
-.usage { display: flex; height: 14px; border-radius: 4px; overflow: hidden; background: var(--tm-free); margin: 4px 0 10px; gap: 2px; }
-.usage i { display: block; height: 100%; }
+.usage { height: 14px; border-radius: 4px; overflow: hidden; background: var(--tm-free); margin: 4px 0 10px; }
+.usage i { display: block; height: 100%; background: var(--series-1); }
 .tmbox { position: relative; height: min(62vh, 620px); min-height: 320px; border-radius: 6px; overflow: hidden;
   background: var(--surface-2); touch-action: manipulation; }
 .tmbox canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -128,7 +130,7 @@ footer { color: var(--text-muted); font-size: 12px; margin: 14px 0 4px; }
     <div class="uptime num">Uptime <b id="uptime">–</b></div>
     <div class="spacer"></div>
     <div class="seg" id="ranges" role="group" aria-label="History range"></div>
-    <button class="btn" id="theme" title="Toggle light/dark">◐</button>
+    <button class="btn" id="theme" title="Toggle light/dark" aria-label="Toggle light/dark">◐</button>
     <span class="status" id="status"><span class="dot"></span><span id="statustext">connecting</span></span>
   </header>
 
@@ -139,7 +141,7 @@ footer { color: var(--text-muted); font-size: 12px; margin: 14px 0 4px; }
       <div class="sub num" id="s-mem">&nbsp;</div><div class="meter"><i id="m-mem"></i></div></div>
     <div class="tile"><div class="label">Swap</div><div class="value num" id="v-swap">–</div>
       <div class="sub num" id="s-swap">&nbsp;</div><div class="meter"><i id="m-swap"></i></div></div>
-    <div class="tile"><div class="label">Network</div><div class="value num" id="v-net">–</div>
+    <div class="tile"><div class="label">Network</div><div class="value two num"><div id="v-down">–</div><div id="v-up">–</div></div>
       <div class="sub num" id="s-net">&nbsp;</div></div>
     <div class="tile"><div class="label">Disk I/O</div><div class="value num" id="v-dio">–</div>
       <div class="sub num" id="s-dio">&nbsp;</div><div class="meter"><i id="m-dio"></i></div></div>
@@ -158,7 +160,7 @@ footer { color: var(--text-muted); font-size: 12px; margin: 14px 0 4px; }
       <span class="muted num" id="scanmeta" style="font-size:12px"></span>
       <button class="btn" id="rescan">Rescan</button>
     </div>
-    <div class="usage" id="usage" title=""></div>
+    <div class="usage" id="usage"><i></i></div>
     <div class="tmbox" id="tmbox">
       <canvas id="tm"></canvas><canvas id="tmo"></canvas>
       <div class="empty" id="tmempty">Waiting for first disk scan…</div>
@@ -167,7 +169,7 @@ footer { color: var(--text-muted); font-size: 12px; margin: 14px 0 4px; }
     <div class="extleg" id="extleg"></div>
   </section>
 
-  <footer id="foot">Samples every 3 s. Longer ranges show averages per bucket.</footer>
+  <footer id="foot"></footer>
 </div>
 
 <script>
@@ -175,8 +177,16 @@ footer { color: var(--text-muted); font-size: 12px; margin: 14px 0 4px; }
 // ------------------------------------------------------------------ helpers
 // Shorthand for getElementById.
 const $ = (id) => document.getElementById(id);
+const colorCache = new Map();  // CSS variable -> value; emptied when the theme changes
 // Current value of a CSS variable, so canvas drawing follows the theme.
-const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+function css(name) {
+  let v = colorCache.get(name);
+  if (v === undefined) {
+    v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    colorCache.set(name, v);
+  }
+  return v;
+}
 // Color of chart series slot n (1-8).
 const SERIES = (n) => css("--series-" + n);
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -185,8 +195,7 @@ function fmtBytes(b, digits) {
   if (b == null || !isFinite(b)) return "–";
   let i = 0, v = Math.abs(b);
   while (v >= 1024 && i < UNITS.length - 1) { v /= 1024; i++; }
-  const d = digits != null ? digits : (v >= 100 || i === 0 ? 0 : v >= 10 ? 1 : 2);
-  return (b < 0 ? "-" : "") + v.toFixed(d) + " " + UNITS[i];
+  return (b < 0 ? "-" : "") + v.toFixed(digits != null ? digits : v >= 100 || i === 0 ? 0 : v >= 10 ? 1 : 2) + " " + UNITS[i];
 }
 // Bytes per second, e.g. "1.50 KB/s".
 const fmtRate = (b) => fmtBytes(b) + "/s";
@@ -199,6 +208,8 @@ function fmtClock(t, withSec) {
   const d = new Date(t * 1000);
   return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + (withSec ? ":" + pad2(d.getSeconds()) : "");
 }
+// Unix time -> local date, e.g. "Dec 26".
+const fmtDate = (t) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 // Seconds -> "3d 04:05:06".
 function fmtUptime(s) {
   s = Math.floor(s);
@@ -207,29 +218,46 @@ function fmtUptime(s) {
 }
 // Seconds -> rough age, e.g. "12 min ago".
 function fmtAgo(sec) {
-  if (sec < 90) return Math.round(sec) + " s ago";
+  if (sec < 90) return Math.max(0, Math.round(sec)) + " s ago";
   if (sec < 5400) return Math.round(sec / 60) + " min ago";
   if (sec < 172800) return (sec / 3600).toFixed(1) + " h ago";
   return Math.round(sec / 86400) + " days ago";
 }
-// Round up to a tidy axis step.
-function niceNum(x) {  // 1, 2, 2.5, 5, 10 x 10^n, rounding up
+// Seconds -> length of a time bucket, e.g. "12 s" or "4 min".
+const fmtSpan = (s) => (s >= 3600 ? s / 3600 + " h" : s >= 60 ? s / 60 + " min" : s + " s");
+// Escape text for use in HTML (file names can contain anything).
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// Round up to a tidy axis step: 1, 2, 2.5, 5 or 10 x 10^n.
+function niceNum(x) {
   if (x <= 0) return 1;
   const e = Math.pow(10, Math.floor(Math.log10(x))), f = x / e;
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e;
 }
-// Tidy top value for a bytes axis that starts at zero.
-function bytesCeil(max) {  // axis max = 4 round gridline steps, in binary units
-  if (max <= 0) return 1024;
-  let u = 1;
-  while (max / 4 / u >= 1024) u *= 1024;
-  return niceNum(max / 4 / u) * u * 4;
+// Axis covering lo..hi bytes, with round steps all labeled in one unit.
+// With `fixedMax` the top is exactly that (total RAM, say).
+function byteAxis(lo, hi, fixedMax, suffix) {
+  const top = fixedMax || Math.max(hi, 1024);
+  let i = 0;
+  while (top >= Math.pow(1024, i + 1) && i < UNITS.length - 1) i++;
+  for (;; i++) {
+    const u = Math.pow(1024, i), step = Math.max(niceNum((top - lo) / 4 / u), 0.01) * u;
+    const max = fixedMax || Math.ceil(top / step - 1e-9) * step;
+    if (!fixedMax && max >= 1024 * u && i < UNITS.length - 1) continue;  // reads better one unit up
+    let digits = 0;
+    while (digits < 3 && Math.abs(Math.round(step / u * 10 ** digits) - step / u * 10 ** digits) > 1e-6) digits++;
+    return { min: Math.floor(lo / step + 1e-9) * step, max, step,
+      label: (v) => (v ? (v / u).toFixed(digits) + " " + UNITS[i] + suffix : "0") };
+  }
 }
-// Fetch a URL and parse its JSON; throws on any HTTP error.
-async function getJSON(url, opts) {
-  const r = await fetch(url, Object.assign({ cache: "no-store" }, opts));
-  if (!r.ok) throw new Error(r.status + " " + url);
-  return r.json();
+const PERCENT_AXIS = { min: 0, max: 100, step: 25, label: (v) => v + "%" };
+// Fetch a URL and parse its JSON; throws on an HTTP error or after `timeout` ms.
+async function getJSON(url, opts, timeout) {
+  const abort = new AbortController(), timer = setTimeout(() => abort.abort(), timeout || 15000);
+  try {
+    const r = await fetch(url, Object.assign({ signal: abort.signal }, opts));
+    if (!r.ok) throw new Error(r.status + " " + url);
+    return await r.json();
+  } finally { clearTimeout(timer); }
 }
 // Read a saved setting; null if storage is empty or blocked.
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
@@ -237,23 +265,34 @@ const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { retur
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
 // ------------------------------------------------------------------ theme
-// Restore the saved theme, wire up the toggle, and follow the system setting.
-(function () {
-  const saved = lsGet("sysdash-theme");
-  if (saved) document.documentElement.dataset.theme = saved;
-  $("theme").onclick = () => {
-    const cur = document.documentElement.dataset.theme ||
-      (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    lsSet("sysdash-theme", next);
-    redrawAll();
-  };
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => redrawAll());
-})();
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+// Switch to "light" or "dark" and repaint. (The first theme is set in <head>.)
+function setTheme(name) {
+  document.documentElement.dataset.theme = name;
+  colorCache.clear();
+  redrawAll();
+}
+// The button switches between light and dark and remembers the choice.
+$("theme").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  lsSet("sysdash-theme", next);
+  setTheme(next);
+};
+// follow the system until a theme has been picked with the button
+darkQuery.addEventListener("change", () => { if (!lsGet("sysdash-theme")) setTheme(darkQuery.matches ? "dark" : "light"); });
 
 // ------------------------------------------------------------------ time chart
-// One card with a legend and a canvas time chart; `cfg` describes its series and axis.
+const PAD = { left: 60, right: 10, top: 8, bottom: 22 };  // room around the plot for labels
+const TIME_STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 432000];
+
+// One card with a legend and a canvas time chart. `cfg`:
+//   title, series [{key, name, slot}], fmt(value)
+//   axis(lo, hi, info)   y axis for values lo..hi
+//   stacked              draw the series on top of each other
+//   fit                  zoom the y axis to the data instead of starting at 0
+//   peak                 history column to draw as a faint "highest sample" line
+//   emptyMsg(info)       text to show instead of a chart
+//   tipExtra(d, i, info) extra tooltip line
 class TimeChart {
   // Build the card inside `host` and attach the hover and touch handlers.
   constructor(host, cfg) {
@@ -261,374 +300,414 @@ class TimeChart {
     const card = document.createElement("div");
     card.className = "card";
     card.innerHTML = '<div class="chead"><h2></h2><div class="legend"></div></div>' +
-      '<div class="cbox"><canvas></canvas><div class="empty" style="display:none"></div><div class="tip"></div></div>';
+      '<div class="cbox"><canvas role="img"></canvas><div class="empty" hidden></div><div class="tip" hidden></div></div>';
     card.querySelector("h2").textContent = cfg.title;
     host.appendChild(card);
-    this.legend = card.querySelector(".legend");
     this.box = card.querySelector(".cbox");
     this.canvas = card.querySelector("canvas");
+    this.canvas.setAttribute("aria-label", cfg.title + " history");
     this.emptyEl = card.querySelector(".empty");
     this.tip = card.querySelector(".tip");
     this.hoverX = null;
-    this.legendVals = cfg.series.map((s) => {
+    this.frame = 0;
+    this.legend = cfg.series.map((s) => {
       const span = document.createElement("span");
-      span.innerHTML = '<i class="sw"></i>' + "<span></span> <b class='num'>–</b>";
-      span.querySelector("span").textContent = s.name;
-      this.legend.appendChild(span);
-      return span;
+      span.innerHTML = '<i class="sw" style="background:var(--series-' + s.slot + ')"></i>' + esc(s.name) + ' <b class="num">–</b>';
+      card.querySelector(".legend").appendChild(span);
+      return span.querySelector("b");
     });
-    new ResizeObserver(() => this.draw()).observe(this.box);
-    // Track the pointer so draw() can place the crosshair.
-    const move = (e) => {
-      const r = this.box.getBoundingClientRect();
-      this.hoverX = e.clientX - r.left;
-      this.draw();
-    };
+    new ResizeObserver(() => this.queueDraw()).observe(this.box);
+    // Track the pointer (or finger) so draw() can place the crosshair.
+    const move = (e) => this.setHover(e.clientX - this.box.getBoundingClientRect().left);
     this.box.addEventListener("pointermove", move);
     this.box.addEventListener("pointerdown", move);
-    this.box.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") { this.hoverX = null; this.draw(); } });
-    document.addEventListener("pointerdown", (e) => {
-      if (this.hoverX != null && !this.box.contains(e.target)) { this.hoverX = null; this.draw(); }
-    });
+    // after a tap the tooltip stays until the next tap elsewhere
+    this.box.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") this.setHover(null); });
+    document.addEventListener("pointerdown", (e) => { if (!this.box.contains(e.target)) this.setHover(null); });
   }
-  // Set the data and visible time range, then redraw.
-  setData(d, x0, x1, bucket, info) {
+  // Move the crosshair to pixel x, or hide it with null.
+  setHover(x) {
+    if (x === this.hoverX) return;
+    this.hoverX = x;
+    this.queueDraw();
+  }
+  // Redraw once on the next frame, however many times this is called before it.
+  queueDraw() {
+    if (!this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; this.draw(); });
+  }
+  // Set the data and visible time range, show the newest `sample` in the legend, and redraw.
+  setData(d, x0, x1, bucket, info, sample) {
     this.d = d; this.x0 = x0; this.x1 = x1; this.bucket = bucket; this.info = info;
-    this.draw();
+    this.cfg.series.forEach((s, i) => { this.legend[i].textContent = sample ? this.cfg.fmt(sample[s.key]) : "–"; });
+    this.queueDraw();
   }
-  // Show the newest sample's values in the legend.
-  setLegendValues(sample) {
-    this.cfg.series.forEach((s, i) => {
-      this.legendVals[i].querySelector(".sw").style.background = SERIES(s.slot);
-      this.legendVals[i].querySelector("b").textContent = sample ? this.cfg.fmt(sample[s.key]) : "–";
-    });
-  }
-  // Draw everything: grid, axis labels, series, then crosshair and tooltip.
+  // Draw everything: axes, series, then crosshair and tooltip.
   draw() {
-    const cv = this.canvas, dpr = window.devicePixelRatio || 1;
-    const W = this.box.clientWidth, H = this.box.clientHeight;
+    const W = this.box.clientWidth, H = this.box.clientHeight, cfg = this.cfg, d = this.d;
     if (!W || !H) return;
-    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
-      cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-    }
-    const ctx = cv.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, W, H);
-    const cfg = this.cfg, d = this.d;
+    const ctx = fitCanvas(this.canvas, W, H);
+    this.tip.hidden = true;
     if (!d) return;
     const msg = cfg.emptyMsg && cfg.emptyMsg(this.info);
-    this.emptyEl.style.display = msg ? "flex" : "none";
-    if (msg) { this.emptyEl.textContent = msg; this.tip.style.display = "none"; return; }
+    this.emptyEl.hidden = !msg;
+    if (msg) { this.emptyEl.textContent = msg; return; }
 
-    const t = d.t, n = t.length;
-    const L = 58, R = 10, T = 8, B = 22, pw = W - L - R, ph = H - T - B;
-    const keys = cfg.series.map((s) => s.key);
-    // cumulative values for stacked charts
-    const vals = keys.map((k) => d[k]);
-    let tops = vals;
-    if (cfg.stacked) {
-      tops = [];
-      let acc = new Array(n).fill(0);
-      for (const v of vals) { acc = acc.map((a, i) => a + v[i]); tops.push(acc); }
-    }
-    // y domain
-    let yMin = 0, yMax;
-    if (cfg.yMax) yMax = cfg.yMax(this.info);
-    if (cfg.autoRange && n) {
-      let lo = Infinity, hi = -Infinity;
-      for (const v of vals) for (const x of v) { if (x < lo) lo = x; if (x > hi) hi = x; }
-      const span = Math.max(hi - lo, hi * 0.002, 1024 * 1024);
-      yMin = Math.max(0, lo - span * 0.6); yMax = hi + span * 0.6;
-    } else if (!yMax) {
-      let hi = 0;
-      for (const v of tops) for (const x of v) if (x > hi) hi = x;
-      yMax = cfg.bytes ? bytesCeil(hi * 1.05) : niceNum(Math.max(hi * 1.05, cfg.minMax || 1) / 4) * 4;
-    }
-    // Time -> x pixel.
-    const X = (tt) => L + (tt - this.x0) / (this.x1 - this.x0) * pw;
-    // Value -> y pixel.
-    const Y = (v) => T + ph - (v - yMin) / (yMax - yMin) * ph;
+    // top edge of each series; stacked ones sit on the series before
+    const tops = cfg.series.map((s) => d[s.key]);
+    if (cfg.stacked) for (let k = 1; k < tops.length; k++) tops[k] = tops[k].map((v, i) => v + tops[k - 1][i]);
+    let lo = Infinity, hi = 0;
+    for (const col of tops) for (const v of col) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    if (cfg.fit && d.t.length) {
+      const room = Math.max(hi - lo, hi * 0.004) * 0.25;
+      lo = Math.max(0, lo - room); hi += room;
+    } else lo = 0;
+    const axis = cfg.axis(lo, hi, this.info);
 
-    // grid + y labels
+    const w = W - PAD.left - PAD.right, h = H - PAD.top - PAD.bottom;
+    const p = {
+      ctx, tops, axis, W, w, h,
+      // Time -> x pixel.
+      X: (t) => PAD.left + (t - this.x0) / (this.x1 - this.x0) * w,
+      // Value -> y pixel.
+      Y: (v) => PAD.top + h - (v - axis.min) / (axis.max - axis.min) * h,
+    };
+    this.drawAxes(p);
+    if (!d.t.length) return;
+    this.drawSeries(p);
+    this.drawHover(p);
+  }
+  // Grid lines, value labels and time labels.
+  drawAxes({ ctx, axis, W, w, h, X, Y }) {
     ctx.font = "11px system-ui, sans-serif";
+    ctx.strokeStyle = css("--grid"); ctx.fillStyle = css("--text-muted"); ctx.lineWidth = 1;
     ctx.textBaseline = "middle"; ctx.textAlign = "right";
-    ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1; ctx.fillStyle = css("--text-muted");
-    for (let i = 0; i <= 4; i++) {
-      const v = yMin + (yMax - yMin) * i / 4, y = Math.round(Y(v)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - R, y); ctx.stroke();
-      ctx.fillText(cfg.axisFmt ? cfg.axisFmt(v, yMax) : cfg.fmt(v), L - 6, y);
+    for (let k = 0; axis.min + k * axis.step <= axis.max * 1.000001; k++) {
+      const v = axis.min + k * axis.step, y = Math.round(Y(v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(PAD.left, y); ctx.lineTo(W - PAD.right, y); ctx.stroke();
+      ctx.fillText(axis.label(v), PAD.left - 6, y);
     }
-    // x labels
-    const spanS = this.x1 - this.x0;
-    const steps = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
-    let step = steps.find((s) => spanS / s <= Math.max(3, Math.floor(pw / 80))) || 21600;
-    ctx.textAlign = "center"; ctx.textBaseline = "top";
-    const tz = new Date().getTimezoneOffset() * 60;
-    for (let tt = Math.ceil((this.x0 - tz) / step) * step + tz; tt <= this.x1; tt += step) {
-      const x = X(tt);
-      if (x < L + 14 || x > W - R - 14) continue;
-      ctx.fillText(fmtClock(tt, step < 60), x, T + ph + 6);
+    ctx.textBaseline = "top"; ctx.textAlign = "center";
+    const span = this.x1 - this.x0, room = Math.max(3, Math.floor(w / 58));
+    const step = TIME_STEPS.find((s) => span / s <= room) || 864000;
+    const tz = new Date().getTimezoneOffset() * 60;  // line labels up with local midnight
+    for (let t = Math.ceil((this.x0 - tz) / step) * step + tz; t <= this.x1; t += step) {
+      const x = X(t);
+      if (x < PAD.left + 14 || x > W - PAD.right - 14) continue;
+      const clock = fmtClock(t, step < 60);
+      ctx.fillText(span > 86400 && clock === "00:00" ? fmtDate(t) : clock, x, PAD.top + h + 6);
     }
-    if (!n) return;
-
-    // break lines where samples are missing (server down)
-    const gap = Math.max(this.bucket, 3) * 2.5;
-    const segs = []; let s0 = 0;
-    for (let i = 1; i <= n; i++) if (i === n || t[i] - t[i - 1] > gap) { segs.push([s0, i - 1]); s0 = i; }
+  }
+  // Fills, then lines, broken wherever samples are missing (server down).
+  drawSeries({ ctx, tops, axis, w, h, X, Y }) {
+    const cfg = this.cfg, d = this.d, t = d.t, n = t.length, xs = t.map(X);
+    const segs = [];
+    for (let i = 1, a = 0; i <= n; i++) if (i === n || t[i] - t[i - 1] > this.bucket * 2.5) { segs.push([a, i - 1]); a = i; }
+    // Add one series' line to the current path, forwards or backwards.
+    const trace = (col, from, to) => {
+      const dir = from <= to ? 1 : -1;
+      for (let i = from; i !== to + dir; i += dir) ctx.lineTo(xs[i], Y(col[i]));
+    };
+    // Stroke a whole series, segment by segment.
+    const line = (col) => { for (const [a, b] of segs) { ctx.beginPath(); trace(col, a, b); ctx.stroke(); } };
 
     ctx.save();
-    ctx.beginPath(); ctx.rect(L, T - 2, pw, ph + 4); ctx.clip();
-    ctx.lineJoin = "round"; ctx.lineCap = "round";
-    cfg.series.forEach((s, k) => {
-      const col = SERIES(s.slot), top = tops[k], base = cfg.stacked && k > 0 ? tops[k - 1] : null;
-      for (const [a, b] of segs) {
-        // fill
-        if (cfg.stacked || cfg.series.length === 1) {
+    ctx.beginPath(); ctx.rect(PAD.left, PAD.top - 2, w, h + 4); ctx.clip();
+    ctx.lineJoin = ctx.lineCap = "round";
+    if (cfg.stacked || cfg.series.length === 1) {
+      ctx.globalAlpha = cfg.stacked ? 0.55 : 0.16;
+      cfg.series.forEach((s, k) => {
+        ctx.fillStyle = SERIES(s.slot);
+        for (const [a, b] of segs) {
           ctx.beginPath();
-          for (let i = a; i <= b; i++) ctx.lineTo(X(t[i]), Y(top[i]));
-          for (let i = b; i >= a; i--) ctx.lineTo(X(t[i]), Y(base ? base[i] : yMin));
-          ctx.closePath();
-          ctx.globalAlpha = cfg.stacked ? 0.55 : 0.16; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
+          trace(tops[k], a, b);
+          if (cfg.stacked && k) trace(tops[k - 1], b, a);
+          else { ctx.lineTo(xs[b], Y(axis.min)); ctx.lineTo(xs[a], Y(axis.min)); }
+          ctx.fill();
         }
-        ctx.beginPath();
-        for (let i = a; i <= b; i++) ctx.lineTo(X(t[i]), Y(top[i]));
-        ctx.strokeStyle = col; ctx.lineWidth = cfg.stacked ? 1.5 : 2; ctx.stroke();
-      }
-    });
-    ctx.restore();
-
-    // hover crosshair + tooltip
-    if (this.hoverX == null || this.hoverX < L || this.hoverX > W - R) { this.tip.style.display = "none"; return; }
-    const ht = this.x0 + (this.hoverX - L) / pw * (this.x1 - this.x0);
-    let lo = 0, hi = n - 1;
-    while (lo < hi) { const m = (lo + hi) >> 1; if (t[m] < ht) lo = m + 1; else hi = m; }
-    if (lo > 0 && Math.abs(t[lo - 1] - ht) < Math.abs(t[lo] - ht)) lo--;
-    const i = lo;
-    if (Math.abs(t[i] - ht) > gap) { this.tip.style.display = "none"; return; }
-    const x = X(t[i]);
-    ctx.strokeStyle = css("--text-muted"); ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, T); ctx.lineTo(Math.round(x) + 0.5, T + ph); ctx.stroke();
-    cfg.series.forEach((s, k) => {
-      ctx.beginPath(); ctx.arc(x, Y(tops[k][i]), 4, 0, Math.PI * 2);
-      ctx.fillStyle = SERIES(s.slot); ctx.fill();
-      ctx.lineWidth = 2; ctx.strokeStyle = css("--surface-1"); ctx.stroke();
-    });
-    let html = '<div class="tt">' + fmtClock(t[i], true) +
-      (this.bucket > 3 ? " · avg of " + (this.bucket >= 60 ? this.bucket / 60 + " min" : this.bucket + " s") : "") + "</div>";
-    for (let k = cfg.series.length - 1; k >= 0; k--) {
-      const s = cfg.series[k];
-      html += '<div class="row"><i class="sw" style="background:' + SERIES(s.slot) + '"></i>' + s.name +
-        '<b class="num">' + cfg.fmt(d[s.key][i]) + "</b></div>";
+      });
+      ctx.globalAlpha = 1;
     }
-    if (cfg.tipExtra) html += cfg.tipExtra(d, i, this.info);
-    this.tip.innerHTML = html;
-    this.tip.style.display = "block";
-    const tw = this.tip.offsetWidth;
-    let tx = x + 12; if (tx + tw > W) tx = x - tw - 12; if (tx < 0) tx = 0;
-    this.tip.style.left = tx + "px"; this.tip.style.top = "4px";
+    const peak = cfg.peak && d[cfg.peak + "_max"];
+    if (peak) {
+      ctx.globalAlpha = 0.55; ctx.lineWidth = 1; ctx.strokeStyle = css("--text-secondary");
+      line(peak);
+      ctx.globalAlpha = 1;
+    }
+    // Last series first: where a stacked series is zero its line lies exactly on
+    // the one below, which should be the color you see.
+    ctx.lineWidth = cfg.stacked ? 1.5 : 2;
+    for (let k = tops.length - 1; k >= 0; k--) { ctx.strokeStyle = SERIES(cfg.series[k].slot); line(tops[k]); }
+    ctx.restore();
   }
+  // Crosshair and tooltip for the sample nearest the pointer.
+  drawHover({ ctx, tops, W, w, h, X, Y }) {
+    const cfg = this.cfg, d = this.d, t = d.t, n = t.length, hx = this.hoverX;
+    if (hx == null || hx < PAD.left || hx > W - PAD.right) return;
+    const at = this.x0 + (hx - PAD.left) / w * (this.x1 - this.x0);
+    let i = 0, end = n - 1;
+    while (i < end) { const m = (i + end) >> 1; if (t[m] < at) i = m + 1; else end = m; }
+    if (i > 0 && at - t[i - 1] < t[i] - at) i--;
+    if (Math.abs(t[i] - at) > this.bucket * 2.5) return;
+
+    const x = X(t[i]), cx = Math.round(x) + 0.5;
+    ctx.strokeStyle = css("--text-muted"); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, PAD.top); ctx.lineTo(cx, PAD.top + h); ctx.stroke();
+    ctx.strokeStyle = css("--surface-1"); ctx.lineWidth = 2;
+    for (let k = tops.length - 1; k >= 0; k--) {
+      ctx.beginPath(); ctx.arc(x, Y(tops[k][i]), 4, 0, Math.PI * 2);
+      ctx.fillStyle = SERIES(cfg.series[k].slot); ctx.fill(); ctx.stroke();
+    }
+
+    const averaged = "cpu_max" in d;
+    let html = '<div class="tt">' + (this.x1 - this.x0 > 86400 ? fmtDate(t[i]) + " " : "") + fmtClock(t[i], true) +
+      (averaged ? " · avg of " + fmtSpan(this.bucket) : "") + "</div>";
+    for (const s of [...cfg.series].reverse()) {
+      const top = d[s.key + "_max"];
+      html += '<div class="row"><i class="sw" style="background:' + SERIES(s.slot) + '"></i>' + esc(s.name) +
+        '<b class="num">' + cfg.fmt(d[s.key][i]) + "</b>" + (top ? '<span class="num">peak ' + cfg.fmt(top[i]) + "</span>" : "") + "</div>";
+    }
+    if (cfg.tipExtra) html += '<div class="tt">' + cfg.tipExtra(d, i, this.info) + "</div>";
+    this.tip.innerHTML = html;
+    this.tip.hidden = false;
+    const tw = this.tip.offsetWidth;
+    this.tip.style.left = Math.max(0, x + 12 + tw > W ? x - tw - 12 : x + 12) + "px";
+  }
+}
+// Match a canvas to its size on the page and the screen density, clear it, and return its context.
+function fitCanvas(cv, W, H) {
+  const dpr = window.devicePixelRatio || 1, pw = Math.round(W * dpr), ph = Math.round(H * dpr);
+  if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return ctx;
 }
 
 // ------------------------------------------------------------------ chart definitions
-const chartHost = $("charts");
+// Percentage with one decimal.
+const fmtPct1 = (v) => fmtPct(v, 1);
+// Axis for a rate that starts at zero.
+const rateAxis = (lo, hi) => byteAxis(0, hi, 0, "/s");
 const charts = [
-  new TimeChart(chartHost, {
-    title: "CPU", stacked: true, yMax: () => 100, fmt: (v) => fmtPct(v, 1), axisFmt: (v) => v.toFixed(0) + "%",
+  {
+    title: "CPU", stacked: true, peak: "cpu", fmt: fmtPct1, axis: () => PERCENT_AXIS,
     series: [{ key: "cpu_user", name: "user", slot: 1 }, { key: "cpu_sys", name: "system", slot: 2 },
              { key: "cpu_iowait", name: "iowait", slot: 3 }, { key: "cpu_steal", name: "steal", slot: 4 }],
-    tipExtra: (d, i) => '<div class="tt" style="margin:3px 0 0">load ' + d.load1[i].toFixed(2) + "</div>",
-  }),
-  new TimeChart(chartHost, {
-    title: "Memory", stacked: true, bytes: true, yMax: (info) => info && info.mem_total,
-    fmt: (v) => fmtBytes(v), axisFmt: (v) => fmtBytes(v, 1),
+    tipExtra: (d, i) => (d.cpu_max ? "busiest sample " + fmtPct1(d.cpu_max[i]) + " · " : "") + "load " + d.load1[i].toFixed(2),
+  }, {
+    title: "Memory", stacked: true, fmt: fmtBytes, axis: (lo, hi, info) => byteAxis(0, hi, info.mem_total, ""),
     series: [{ key: "mem_used", name: "used", slot: 1 }, { key: "mem_cache", name: "buff/cache", slot: 2 }],
-  }),
-  new TimeChart(chartHost, {
-    title: "Swap", bytes: true, yMax: (info) => info && info.swap_total,
-    fmt: (v) => fmtBytes(v), axisFmt: (v) => fmtBytes(v, 1),
-    emptyMsg: (info) => info && !info.swap_total ? "No swap configured" : "",
+  }, {
+    title: "Swap", fmt: fmtBytes, axis: (lo, hi, info) => byteAxis(0, hi, info.swap_total, ""),
+    emptyMsg: (info) => (info.swap_total ? "" : "No swap configured"),
     series: [{ key: "swap_used", name: "used", slot: 1 }],
-  }),
-  new TimeChart(chartHost, {
-    title: "Network", bytes: true, fmt: fmtRate, axisFmt: (v) => fmtBytes(v, 0) + "/s",
+  }, {
+    title: "Network", fmt: fmtRate, axis: rateAxis,
     series: [{ key: "net_rx", name: "down", slot: 1 }, { key: "net_tx", name: "up", slot: 2 }],
-  }),
-  new TimeChart(chartHost, {
-    title: "Disk throughput", bytes: true, fmt: fmtRate, axisFmt: (v) => fmtBytes(v, 0) + "/s",
+  }, {
+    title: "Disk throughput", fmt: fmtRate, axis: rateAxis,
     series: [{ key: "disk_read", name: "read", slot: 1 }, { key: "disk_write", name: "write", slot: 2 }],
-  }),
-  new TimeChart(chartHost, {
-    title: "Disk busy", yMax: () => 100, fmt: (v) => fmtPct(v, 1), axisFmt: (v) => v.toFixed(0) + "%",
+  }, {
+    title: "Disk busy", peak: "disk_busy", fmt: fmtPct1, axis: () => PERCENT_AXIS,
     series: [{ key: "disk_busy", name: "time with I/O in flight", slot: 1 }],
-  }),
-  new TimeChart(chartHost, {
-    title: "Disk space used", autoRange: true, bytes: true, fmt: (v) => fmtBytes(v, 2), axisFmt: (v) => fmtBytes(v, 2),
+  }, {
+    title: "Disk space used", fit: true, fmt: (v) => fmtBytes(v, 2), axis: (lo, hi) => byteAxis(lo, hi, 0, ""),
     series: [{ key: "disk_used", name: "used", slot: 1 }],
-    tipExtra: (d, i, info) => info ? '<div class="tt" style="margin:3px 0 0">' +
-      fmtPct(100 * d.disk_used[i] / info.disk_total, 1) + " of " + fmtBytes(info.disk_total) + "</div>" : "",
-  }),
-];
+    tipExtra: (d, i, info) => fmtPct1(100 * d.disk_used[i] / info.disk_total) + " of " + fmtBytes(info.disk_total),
+  },
+].map((cfg) => new TimeChart($("charts"), cfg));
 
 // ------------------------------------------------------------------ data loop
+// bucket 0 = every sample. Ranges past 24h are only offered if the server keeps that much.
 const RANGES = [
-  { label: "5m", range: 300, bucket: 3 }, { label: "15m", range: 900, bucket: 3 },
+  { label: "5m", range: 300, bucket: 0 }, { label: "15m", range: 900, bucket: 0 },
   { label: "1h", range: 3600, bucket: 12 }, { label: "6h", range: 21600, bucket: 60 },
-  { label: "24h", range: 86400, bucket: 240 },
+  { label: "24h", range: 86400, bucket: 240 }, { label: "3d", range: 259200, bucket: 720 },
+  { label: "7d", range: 604800, bucket: 1800 }, { label: "30d", range: 2592000, bucket: 7200 },
 ];
 let cur = RANGES[parseInt(lsGet("sysdash-range"), 10)] || RANGES[1];
-let hist = null, info = null, lastLive = null, uptimeBase = null, offline = false, gen = 0;
+let hist = null, bucket = 3;             // history on screen, and the seconds each point covers
+let info = null, lastLive = null, uptimeBase = null;
+let busy = false, pending = false, gen = 0;  // gen changes when a request in flight is out of date
+let poll = 0, pollEvery = 0, offered = 0;
 
-RANGES.forEach((r, idx) => {
-  const b = document.createElement("button");
-  b.textContent = r.label;
-  b.setAttribute("aria-pressed", r === cur);
-  b.onclick = () => {
-    cur = r; lsSet("sysdash-range", idx); hist = null; gen++;
-    [...$("ranges").children].forEach((c, j) => c.setAttribute("aria-pressed", j === idx));
-    tick();
-  };
-  $("ranges").appendChild(b);
-});
-
+// Show the range buttons, up to the first one that covers `hours` of history.
+function buildRanges(hours) {
+  let n = RANGES.findIndex((r) => r.range >= hours * 3600) + 1 || RANGES.length;
+  n = Math.max(n, 5);
+  if (n === offered) return;
+  offered = n;
+  if (RANGES.indexOf(cur) >= n) setRange(RANGES[1]);
+  $("ranges").replaceChildren(...RANGES.slice(0, n).map((r) => {
+    const b = document.createElement("button");
+    b.textContent = r.label;
+    b.setAttribute("aria-pressed", r === cur);
+    b.onclick = () => setRange(r);
+    return b;
+  }));
+}
+// Switch the charts to another time range.
+function setRange(r) {
+  cur = r; hist = null; gen++;
+  lsSet("sysdash-range", RANGES.indexOf(r));
+  [...$("ranges").children].forEach((b, i) => b.setAttribute("aria-pressed", RANGES[i] === r));
+  tick();
+}
 // Append newly fetched samples, replacing any that overlap.
 function mergeHistory(fresh) {
   if (!hist || !hist.t.length) { hist = fresh; return; }
   if (!fresh.t.length) return;
-  const first = fresh.t[0];
-  let cut = hist.t.length;
-  while (cut > 0 && hist.t[cut - 1] >= first) cut--;
-  for (const k in hist) hist[k] = hist[k].slice(0, cut).concat(fresh[k]);
+  let keep = hist.t.length;
+  while (keep > 0 && hist.t[keep - 1] >= fresh.t[0]) keep--;
+  for (const k in hist) { hist[k].length = keep; hist[k].push(...fresh[k]); }
 }
 // Drop samples that have scrolled off the left edge.
-function trimHistory(now) {
-  if (!hist) return;
-  const start = now - cur.range - cur.bucket;
-  let i = 0; while (i < hist.t.length && hist.t[i] < start) i++;
-  if (i) for (const k in hist) hist[k] = hist[k].slice(i);
+function trimHistory(start) {
+  const n = hist.t.findIndex((t) => t >= start);
+  if (n > 0) for (const k in hist) hist[k].splice(0, n);
 }
-
-let busy = false, pending = false;
-// One update: fetch live stats and new history, then render. Never runs twice at once.
+// One update: fetch live stats and any new history, then render. Never runs twice at once.
 async function tick() {
   if (busy) { pending = true; return; }
   busy = true; pending = false;
-  const myGen = gen, rng = cur;
+  const myGen = gen;
   try {
-    const live = await getJSON("api/live");
+    // after the first load, ask only for what is new (the last bucket may still be filling)
+    const last = hist && hist.t.length ? hist.t[hist.t.length - 1] : 0;
+    const live = await getJSON("api/live?range=" + cur.range + "&bucket=" + cur.bucket +
+      "&since=" + (last && !("cpu_max" in hist) ? last + 0.05 : last), { cache: "no-store" });
+    if (myGen !== gen) return;  // the range changed meanwhile; the queued tick reloads
     info = live.info; lastLive = live;
     uptimeBase = { up: live.uptime, at: performance.now() };
-    // history: full load on range change, otherwise only the newest bucket(s)
-    let since = 0;
-    if (hist && hist.t.length) since = cur.bucket > 3 ? hist.t[hist.t.length - 1] : hist.t[hist.t.length - 1] + 0.05;
-    const h = await getJSON("api/history?range=" + rng.range + "&bucket=" + rng.bucket + "&since=" + since);
-    if (myGen !== gen) return;  // range changed mid-request; the queued tick reloads
-    mergeHistory(h.data);
-    trimHistory(live.now);
+    setPoll(info.interval);
+    buildRanges(info.retention_hours);
+    if (myGen !== gen) return;  // the saved range is no longer offered
+    if (last > live.now + 60) { hist = null; pending = true; }  // server clock was set back: reload
+    bucket = live.history.bucket || info.interval;
+    mergeHistory(live.history.data);
+    trimHistory(live.now - cur.range - bucket);
     setOnline(true);
     render(live);
     maybeLoadScan(live.scan);
   } catch (e) {
+    console.warn(e);
     setOnline(false);
   } finally {
     busy = false;
     if (pending) tick();
   }
 }
-// Update the live/offline indicator.
+// Update every `seconds`, but only while the page is visible.
+function setPoll(seconds) {
+  if (seconds === pollEvery) return;
+  pollEvery = seconds;
+  clearInterval(poll);
+  poll = setInterval(() => { if (!document.hidden) tick(); }, seconds * 1000);
+}
+// Update the live/offline indicator, and stop the uptime clock while offline.
 function setOnline(on) {
-  offline = !on;
+  if (!on) uptimeBase = null;
   $("status").classList.toggle("offline", !on);
   $("statustext").textContent = on ? "live" : "offline – retrying";
 }
 // Refresh the header, charts, tiles and footer from one live response.
 function render(live) {
-  const s = live.sample;
+  const s = live.sample, now = live.now, fs = live.fs;
   $("host").textContent = info.hostname;
   document.title = info.hostname + " · dashboard";
   $("sysmeta").textContent = info.os + " · kernel " + info.kernel + " · " + info.cpu_count + " vCPU" +
     (info.cpu_model ? " (" + info.cpu_model.replace(/\s+/g, " ") + ")" : "") + " · " + fmtBytes(info.mem_total) + " RAM";
-  const now = live.now;
-  for (const c of charts) {
-    c.setData(hist, now - cur.range, now, cur.bucket, info);
-    c.setLegendValues(s);
-  }
+  for (const c of charts) c.setData(hist, now - cur.range, now, bucket, info, s);
+  setTile("disk", fmtPct(fs.pct), fmtBytes(fs.used) + " used · " + fmtBytes(fs.avail) + " free of " + fmtBytes(fs.total), fs.pct, 90);
   if (!s) return;
   setTile("cpu", fmtPct(s.cpu), "load " + live.load.map((x) => x.toFixed(2)).join(" / ") +
     (s.cpu_steal >= 1 ? " · steal " + fmtPct(s.cpu_steal) : ""), s.cpu);
   const mp = 100 * s.mem_used / info.mem_total;
-  setTile("mem", fmtPct(mp), fmtBytes(s.mem_used) + " of " + fmtBytes(info.mem_total) + " · " + fmtBytes(s.mem_avail) + " available", mp);
+  setTile("mem", fmtPct(mp), fmtBytes(s.mem_used) + " of " + fmtBytes(info.mem_total) + " · " + fmtBytes(s.mem_avail) + " available", mp, 90);
   if (info.swap_total) {
     const sp = 100 * s.swap_used / info.swap_total;
     setTile("swap", fmtPct(sp), fmtBytes(s.swap_used) + " of " + fmtBytes(info.swap_total), sp);
   } else setTile("swap", "none", "no swap configured", 0);
-  $("v-net").innerHTML = "↓ " + esc(fmtRate(s.net_rx));
-  $("s-net").textContent = "↑ " + fmtRate(s.net_tx) + " · " + info.net_ifaces.join(", ");
+  $("v-down").textContent = "↓ " + fmtRate(s.net_rx);
+  $("v-up").textContent = "↑ " + fmtRate(s.net_tx);
+  $("s-net").textContent = info.net_ifaces.join(", ");
   setTile("dio", fmtPct(s.disk_busy), "R " + fmtRate(s.disk_read) + " · W " + fmtRate(s.disk_write), s.disk_busy);
-  const fs = live.fs;
-  setTile("disk", fmtPct(fs.pct), fmtBytes(fs.used) + " used · " + fmtBytes(fs.avail) + " free of " + fmtBytes(fs.total), fs.pct);
-  $("foot").textContent = "Samples every 3 s · showing last " + cur.label +
-    (cur.bucket > 3 ? " (averaged per " + (cur.bucket >= 60 ? cur.bucket / 60 + " min" : cur.bucket + " s") + ")" : "") +
-    " · last sample " + fmtClock(s.t, true);
+  $("foot").textContent = "Samples every " + fmtSpan(info.interval) + " · showing last " + cur.label +
+    ("cpu_max" in hist ? " (averaged per " + fmtSpan(bucket) + "; faint lines are the highest sample)" : "") +
+    " · last sample " + fmtClock(s.t, true) + " · sysdash " + info.version;
 }
-// Set one tile's value, subtitle and meter.
-function setTile(id, value, sub, pct) {
+// Set one tile's value, subtitle and meter; at `warnAt` percent or more it is flagged.
+function setTile(id, value, sub, pct, warnAt) {
+  const warn = pct >= warnAt, meter = $("m-" + id);
   $("v-" + id).textContent = value;
-  $("s-" + id).textContent = sub;
-  const m = $("m-" + id);
-  if (m) { m.style.width = Math.max(0, Math.min(100, pct)) + "%"; m.style.background = SERIES(1); }
+  $("s-" + id).textContent = (warn ? "⚠ " : "") + sub;
+  meter.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  meter.classList.toggle("warn", warn);
 }
-// Escape text for use in HTML (file names can contain anything).
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-setInterval(() => {
-  if (uptimeBase) $("uptime").textContent = fmtUptime(uptimeBase.up + (performance.now() - uptimeBase.at) / 1000);
+setInterval(() => {  // the server is asked every few seconds; count uptime in between
+  if (uptimeBase && !document.hidden) $("uptime").textContent = fmtUptime(uptimeBase.up + (performance.now() - uptimeBase.at) / 1000);
 }, 250);
-setInterval(tick, 3000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+buildRanges(Math.max(24, cur.range / 3600));  // corrected once the server says what it keeps
+setPoll(3);
 tick();
 
 // ------------------------------------------------------------------ treemap
-const tm = { data: null, meta: null, view: [], leaves: [], dirs: [], extColor: new Map(), sel: null, hover: null, loadedAt: 0 };
-const tmCanvas = $("tm"), tmOver = $("tmo"), tmBox = $("tmbox");
-
+const NO_BLOCK = $("tminfo").innerHTML;  // the hint shown when no block is picked
+const HEADER = 15;  // height of a folder's title strip
+// data: scan tree, view: folders from the root down to the one shown,
+// root/leaves/dirs: laid-out rectangles, sel/hover: the rectangle picked or pointed at
+const tm = { data: null, meta: null, view: [], root: null, leaves: [], dirs: [], ext: [], extSlot: new Map(), sel: null, hover: null };
+const tmBox = $("tmbox");
 let scanLoading = false;
-// Download the newest disk scan and rebuild the map from it.
+
+// Download the newest disk scan and rebuild the map, staying in the same folder if it still exists.
 async function loadScan() {
   if (scanLoading) return;
   scanLoading = true;
   try {
-    const r = await getJSON("api/scan");
+    const r = await getJSON("api/scan", { cache: "no-cache" }, 60000);
     if (!r.tree) return;
-    tm.data = r.tree; tm.meta = r.meta; tm.loadedAt = r.meta.finished;
-    tm.view = [tm.data]; tm.sel = null; tm.hover = null;
-    computeExtColors();
-    $("tmempty").style.display = "none";
-    layoutTreemap(); drawTreemap(); renderCrumbs(); renderInfo(null); renderUsage(); renderScanMeta(lastLive && lastLive.scan);
-  } catch (e) { /* retried on next tick */ }
+    const view = [r.tree];
+    for (const old of tm.view.slice(1)) {
+      const same = view[view.length - 1].c.find((k) => k.c && k.n === old.n);
+      if (!same) break;
+      view.push(same);
+    }
+    tm.data = r.tree; tm.meta = r.meta;
+    $("tmempty").hidden = true;
+    findExtensions(); renderLegend(); renderUsage(); showFolder(view);
+    if (lastLive) renderScanMeta(lastLive.scan);
+  } catch (e) { /* retried on the next tick */ }
   finally { scanLoading = false; }
 }
 // Show scan progress, and load the result when a newer one is ready.
 function maybeLoadScan(st) {
   renderScanMeta(st);
-  if (st && st.last && st.last.finished !== tm.loadedAt && !st.running) loadScan();
-  $("rescan").disabled = !!(st && st.running);
-  if (st && st.running && !tm.data) $("tmempty").textContent = "Scanning… " + st.progress.files.toLocaleString() + " files, " + fmtBytes(st.progress.bytes);
+  $("rescan").disabled = st.running;
+  if (st.running && !tm.data) $("tmempty").textContent = "Running the first disk scan…";
+  if (!st.running && st.last && st.last.finished !== (tm.meta && tm.meta.finished)) loadScan();
 }
 // Show when the last scan ran, or how far the current one is.
 function renderScanMeta(st) {
   const el = $("scanmeta");
-  if (st && st.running) { el.textContent = "scanning… " + st.progress.files.toLocaleString() + " files · " + fmtBytes(st.progress.bytes); return; }
+  if (st.running) { el.textContent = "scanning… " + st.progress.files.toLocaleString() + " files · " + fmtBytes(st.progress.bytes); return; }
   if (!tm.meta) { el.textContent = ""; return; }
   const m = tm.meta;
-  el.textContent = "scanned " + fmtAgo(Date.now() / 1000 - m.finished) + " · " + m.files.toLocaleString() + " files in " + m.duration + " s" +
+  el.textContent = "scanned " + fmtAgo(lastLive.now - m.finished) + " · " + m.files.toLocaleString() + " files in " + m.duration + " s" +
     (m.errors ? " · " + m.errors + " unreadable" : "");
 }
+// Ask for a new scan; if the server says no, show why.
 $("rescan").onclick = async () => {
   $("rescan").disabled = true;
-  try { await getJSON("api/scan", { method: "POST" }); } catch (e) {}
-  tick();
+  let r = null;
+  try { r = await getJSON("api/scan", { method: "POST" }); } catch (e) { /* tick() shows that we're offline */ }
+  await tick();
+  if (r && r.reason) $("scanmeta").textContent = r.reason;
 };
-$("showfree").onchange = () => { layoutTreemap(); drawTreemap(); };
+// Show or hide the free-space block.
+$("showfree").onchange = () => { drawTreemap(true); renderInfo(tm.sel); };
 
 // File extension used for coloring, or "" if it has no meaningful one.
 function extOf(name) {
@@ -640,31 +719,25 @@ function extOf(name) {
   const e = name.slice(i + 1);
   return /^[a-z0-9_+]*[a-z][a-z0-9_+]*$/.test(e) ? e : "";
 }
-// Give the 8 largest file types a color each, and draw the legend.
-function computeExtColors() {
+// Find the 8 file types that use the most space, and give each a color slot.
+function findExtensions() {
   const sums = new Map();
   // Add up the bytes per extension.
   (function walk(n) {
-    if (n.c) { for (const k of n.c) walk(k); return; }
-    if (n.o) return;
-    const e = extOf(n.n);
-    sums.set(e, (sums.get(e) || 0) + n.s);
+    if (n.c) { n.c.forEach(walk); return; }
+    const e = n.o ? "" : extOf(n.n);
+    if (e) sums.set(e, (sums.get(e) || 0) + n.s);
   })(tm.data);
-  const top = [...sums.entries()].filter(([e]) => e).sort((a, b) => b[1] - a[1]).slice(0, 8);
-  tm.extColor = new Map(top.map(([e], i) => [e, i + 1]));
-  tm.extSums = top;
-  const leg = $("extleg");
-  leg.innerHTML = "";
-  // Add one legend entry.
-  const add = (color, label, size) => {
-    const s = document.createElement("span");
-    s.innerHTML = '<i class="sw" style="background:' + color + '"></i>' + esc(label) + ' <b class="num">' + esc(size) + "</b>";
-    leg.appendChild(s);
-  };
-  top.forEach(([e, sz], i) => add(SERIES(i + 1), "." + e, fmtBytes(sz)));
-  add(css("--tm-other"), "other files / small items", "");
-  add(css("--tm-dir"), "folders too small to split", "");
-  add(css("--tm-free"), "free space", "");
+  tm.ext = [...sums].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  tm.extSlot = new Map(tm.ext.map(([e], i) => [e, i + 1]));
+}
+// Explain the map's colors below it.
+function renderLegend() {
+  // One legend entry; `color` is a CSS variable name.
+  const entry = (color, label, size) => '<span><i class="sw" style="background:var(' + color + ')"></i>' + esc(label) +
+    (size == null ? "" : ' <b class="num">' + fmtBytes(size) + "</b>") + "</span>";
+  $("extleg").innerHTML = tm.ext.map(([e, size], i) => entry("--series-" + (i + 1), "." + e, size)).join("") +
+    entry("--tm-other", "other files / small items") + entry("--tm-dir", "folders too small to split") + entry("--tm-free", "free space");
 }
 // Fill color for one block.
 function nodeColor(n) {
@@ -672,7 +745,7 @@ function nodeColor(n) {
   if (n.unacc) return css("--tm-unacc");
   if (n.c) return css("--tm-dir");
   if (n.o) return css("--tm-other");
-  const slot = tm.extColor.get(extOf(n.n));
+  const slot = tm.extSlot.get(extOf(n.n));
   return slot ? SERIES(slot) : css("--tm-other");
 }
 // The folder being viewed, with free space added at the top level.
@@ -683,7 +756,7 @@ function viewRootNode() {
   const extra = [{ n: "Free space", s: tm.meta.fs_avail, free: 1 }];
   const unacc = tm.meta.fs_used - tm.meta.bytes;
   if (unacc > tm.meta.fs_used * 0.005) extra.push({ n: "Unaccounted (fs metadata, reserved blocks, unreadable)", s: unacc, unacc: 1 });
-  return Object.assign({}, v, { c: v.c.concat(extra).sort((a, b) => b.s - a.s), s: v.s + extra.reduce((a, b) => a + b.s, 0), virt: true });
+  return Object.assign({}, v, { c: v.c.concat(extra).sort((a, b) => b.s - a.s), s: v.s + extra.reduce((a, b) => a + b.s, 0) });
 }
 // Join a folder path and a name.
 function joinPath(base, name) { return base === "/" ? "/" + name : base.replace(/\/$/, "") + "/" + name; }
@@ -719,16 +792,18 @@ function squarify(items, x, y, w, h, place) {
     i = j;
   }
 }
-const HEADER = 15;
 // Work out the rectangle of every file and folder in the current view.
 function layoutTreemap() {
-  tm.leaves = []; tm.dirs = [];
-  if (!tm.data) return;
+  tm.leaves = []; tm.dirs = []; tm.hover = null;
+  const picked = tm.sel && tm.sel.node;
+  tm.sel = null;
   const W = tmBox.clientWidth, H = tmBox.clientHeight;
   const root = viewRootNode(), base = viewPath();
   // Place one node, then its children inside it.
   (function layout(node, x, y, w, h, depth, path, parent) {
-    const rec = { x, y, w, h, node, depth, path, parent };
+    const rec = { x, y, w, h, node, depth, path, parent, kids: [] };
+    if (parent) parent.kids.push(rec); else tm.root = rec;
+    if (node === picked) tm.sel = rec;  // keep the selection when only the size changed
     if (node.c && node.c.length && w >= 3 && h >= 3) {
       let ix = x, iy = y, iw = w, ih = h;
       if (depth > 0) {
@@ -760,15 +835,6 @@ function shade(ctx, r, color) {
   ctx.fillStyle = g;
   ctx.fillRect(r.x, r.y, r.w, r.h);
 }
-// Match a canvas to its box and the screen density, clear it, and return its context.
-function sizeCanvas(cv, ctxOnly) {
-  const dpr = window.devicePixelRatio || 1, W = tmBox.clientWidth, H = tmBox.clientHeight;
-  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
-  const ctx = cv.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, W, H);
-  return ctx;
-}
 // Shorten text with an ellipsis to fit maxW pixels.
 function clipText(ctx, text, maxW) {
   if (ctx.measureText(text).width <= maxW) return text;
@@ -776,10 +842,11 @@ function clipText(ctx, text, maxW) {
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ctx.measureText(text.slice(0, m) + "…").width <= maxW) lo = m; else hi = m - 1; }
   return lo ? text.slice(0, lo) + "…" : "";
 }
-// Paint the map: folder frames, then blocks, then labels.
-function drawTreemap() {
-  const ctx = sizeCanvas(tmCanvas);
+// Paint the map: folder frames, then blocks, then labels. `relayout` recalculates the blocks first.
+function drawTreemap(relayout) {
   if (!tm.data) return;
+  if (relayout) layoutTreemap();
+  const ctx = fitCanvas($("tm"), tmBox.clientWidth, tmBox.clientHeight);
   const surf = css("--surface-1"), hdr = css("--surface-3"), txt = css("--text-primary"), txt2 = css("--text-secondary");
   // folder frames + headers
   for (const d of tm.dirs) {
@@ -825,7 +892,7 @@ function drawTreemap() {
 }
 // Outline the hovered or selected block and the folders that contain it.
 function drawOverlay() {
-  const ctx = sizeCanvas(tmOver);
+  const ctx = fitCanvas($("tmo"), tmBox.clientWidth, tmBox.clientHeight);
   const r = tm.hover || tm.sel;
   if (!r) return;
   ctx.strokeStyle = css("--text-secondary"); ctx.lineWidth = 1;
@@ -833,16 +900,15 @@ function drawOverlay() {
   ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 2;
   ctx.strokeRect(r.x + 1, r.y + 1, Math.max(0, r.w - 2), Math.max(0, r.h - 2));
 }
-// The block or folder header under the pointer, or null.
+// The block or folder under the pointer, or null.
 function hitTest(e) {
   const b = tmBox.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
-  for (const r of tm.leaves) if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return r;
-  // a folder header strip
-  for (let i = tm.dirs.length - 1; i >= 0; i--) {
-    const d = tm.dirs[i];
-    if (d.header && x >= d.x && x < d.x + d.w && y >= d.y && y < d.y + HEADER + 1) return d;
+  let found = null;
+  for (let next = tm.root; next;) {
+    found = next;
+    next = found.kids.find((r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
   }
-  return null;
+  return found === tm.root ? null : found;
 }
 // the folder to open: the clicked item's ancestor one level below the current view
 function zoomTarget(r) {
@@ -853,67 +919,56 @@ function zoomTarget(r) {
 }
 // Open a folder in the map.
 function zoomTo(rec) {
-  if (!rec) return;
-  const chain = [];
-  for (let p = rec; p && p.depth > 0; p = p.parent) chain.unshift(p.node);
-  tm.view = tm.view.concat(chain);
-  tm.sel = tm.hover = null;
-  layoutTreemap(); drawTreemap(); renderCrumbs(); renderInfo(null);
+  if (rec) showFolder(tm.view.concat(rec.node));
+}
+// Show the last folder of `view`, a list of nested folders starting at the root.
+function showFolder(view) {
+  tm.view = view; tm.sel = tm.hover = null;
+  drawTreemap(true); renderCrumbs(); renderInfo(null);
 }
 // Rebuild the clickable folder path.
 function renderCrumbs() {
-  const el = $("crumbs"); el.innerHTML = "";
-  tm.view.forEach((n, i) => {
-    if (i) { const s = document.createElement("span"); s.className = "sep"; s.textContent = "›"; el.appendChild(s); }
-    const a = document.createElement("a");
-    a.textContent = i === 0 ? n.n : n.n;
-    a.onclick = () => { tm.view = tm.view.slice(0, i + 1); tm.sel = tm.hover = null; layoutTreemap(); drawTreemap(); renderCrumbs(); renderInfo(null); };
-    el.appendChild(a);
-  });
+  const el = $("crumbs");
+  el.innerHTML = tm.view.map((n) => "<button>" + esc(n.n) + "</button>").join('<span class="sep">›</span>');
+  el.querySelectorAll("button").forEach((b, i) => { b.onclick = () => showFolder(tm.view.slice(0, i + 1)); });
 }
 // Draw the used/free bar above the map.
 function renderUsage() {
   const m = tm.meta, el = $("usage");
-  el.innerHTML = "";
-  if (!m) return;
-  const used = document.createElement("i");
-  used.style.width = (100 * m.fs_used / (m.fs_used + m.fs_avail)) + "%";
-  used.style.background = SERIES(1);
-  el.appendChild(used);
+  el.firstChild.style.width = (100 * m.fs_used / (m.fs_used + m.fs_avail)) + "%";
   el.title = fmtBytes(m.fs_used) + " used · " + fmtBytes(m.fs_avail) + " free (of " + fmtBytes(m.fs_total) + ")";
 }
 // Show the details of one block, or the hint when there is none.
 function renderInfo(r) {
   const el = $("tminfo");
-  if (!r) { el.innerHTML = '<span class="muted">Hover or tap a block for details. Double-click (or use the button) to zoom into a folder.</span>'; return; }
+  if (!r) { el.innerHTML = NO_BLOCK; return; }
   const n = r.node, viewSize = tm.view[tm.view.length - 1].s, m = tm.meta;
-  let kind = n.free ? "free space" : n.unacc ? "not attributed to files" : n.o ? "many small items grouped" : n.c ? "folder · " + (n.f || 0).toLocaleString() + " files" : "file";
+  const kind = n.free ? "free space" : n.unacc ? "not attributed to files" : n.o ? "many small items grouped" : n.c ? "folder · " + (n.f || 0).toLocaleString() + " files" : "file";
   let html = '<span class="path">' + esc(r.path || n.n) + "</span><b class='num'>" + esc(fmtBytes(n.s)) + "</b>" +
     '<span class="muted num">' + esc(kind) + (n.free || n.unacc ? "" : " · " + fmtPct(100 * n.s / viewSize, 1) + " of view") +
     " · " + fmtPct(100 * n.s / m.fs_total, 2) + " of disk</span>";
   const z = zoomTarget(r);
-  if (z && z.node.c) html += '<button class="btn" id="zoombtn">Open ' + esc(z.node.n) + "</button>";
+  if (z) html += '<button class="btn" id="zoombtn">Open ' + esc(z.node.n) + "</button>";
   el.innerHTML = html;
   const zb = $("zoombtn"); if (zb) zb.onclick = () => zoomTo(z);
 }
+// Mouse: hovering shows details, clicking keeps them, double-clicking zooms in. Touch: tap to pick a block.
 tmBox.addEventListener("pointermove", (e) => {
   if (e.pointerType !== "mouse" || !tm.data) return;
   const r = hitTest(e);
   if (r !== tm.hover) { tm.hover = r; drawOverlay(); renderInfo(r || tm.sel); }
 });
-tmBox.addEventListener("pointerleave", () => { tm.hover = null; drawOverlay(); renderInfo(tm.sel); });
+tmBox.addEventListener("pointerleave", () => { if (!tm.data) return; tm.hover = null; drawOverlay(); renderInfo(tm.sel); });
 tmBox.addEventListener("click", (e) => { if (!tm.data) return; tm.sel = hitTest(e); tm.hover = null; drawOverlay(); renderInfo(tm.sel); });
 tmBox.addEventListener("dblclick", (e) => { if (tm.data) zoomTo(zoomTarget(hitTest(e))); });
 let tmResize = 0;
-new ResizeObserver(() => { clearTimeout(tmResize); tmResize = setTimeout(() => { layoutTreemap(); drawTreemap(); }, 120); }).observe(tmBox);
+// Lay the map out again once a resize settles.
+new ResizeObserver(() => { clearTimeout(tmResize); tmResize = setTimeout(() => drawTreemap(true), 120); }).observe(tmBox);
 
-// Repaint everything after a theme change.
+// Repaint the canvases after a theme change; the rest of the page follows the CSS.
 function redrawAll() {
-  requestAnimationFrame(() => {
-    for (const c of charts) { c.draw(); c.setLegendValues(lastLive && lastLive.sample); }
-    if (lastLive) render(lastLive);
-    if (tm.data) { computeExtColors(); drawTreemap(); renderUsage(); }
-  });
+  for (const c of charts) c.queueDraw();
+  drawTreemap();
 }
 </script>
 </body>

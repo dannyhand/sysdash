@@ -4,7 +4,7 @@ sysdash - tiny system dashboard backend for a single Linux server.
 
 * Standard library only (Python 3.8+). Reads /proc and /sys directly.
 * Samples CPU, memory, swap, network, disk I/O and disk space every 3 seconds
-  and keeps a ring buffer of history (default 24 h), persisted across restarts.
+  and keeps the last 24 hours in memory, saved to disk so restarts don't lose it.
 * Scans a filesystem (default "/") into a pruned size tree for a treemap.
 * Serves the dashboard page and a small JSON API. Meant to sit behind Apache
   (reverse proxy + auth) and listen on 127.0.0.1 only.
@@ -12,6 +12,7 @@ sysdash - tiny system dashboard backend for a single Linux server.
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -22,10 +23,11 @@ import sys
 import threading
 import time
 from array import array
+from bisect import bisect_left
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-INTERVAL = 3.0  # seconds between samples
+VERSION = "1.1.0"
 
 FIELDS = [
     "t",          # unix time of sample
@@ -34,7 +36,7 @@ FIELDS = [
     "cpu_sys",    # % system + irq + softirq
     "cpu_iowait", # % iowait
     "cpu_steal",  # % steal (hypervisor took it - watch this on Lightsail burst instances)
-    "mem_used",   # bytes, same definition as `free`
+    "mem_used",   # bytes, total - free - buffers/cache
     "mem_cache",  # bytes, buffers + page cache + reclaimable slab
     "mem_avail",  # bytes, MemAvailable
     "swap_used",  # bytes
@@ -46,7 +48,15 @@ FIELDS = [
     "disk_used",  # bytes used on the scanned filesystem
     "load1",      # 1-minute load average
 ]
-FIDX = {name: i for i, name in enumerate(FIELDS)}
+
+# Fields that spike. Averaged history also carries each bucket's highest sample
+# for these, as "<name>_max", so a short spike still shows on the long ranges.
+PEAK_FIELDS = ("cpu", "net_rx", "net_tx", "disk_read", "disk_write", "disk_busy")
+
+
+def log(*args):
+    """Print a line to stderr, which systemd puts in the journal."""
+    print(*args, file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -80,13 +90,20 @@ def read_meminfo():
 
 
 def default_ifaces():
-    """Return the names of the interfaces that carry a default route."""
+    """Return the names of the interfaces that carry a default route (IPv4 or IPv6)."""
     names = set()
     try:
         for line in read_file("/proc/net/route").splitlines()[1:]:
-            p = line.split()
-            if len(p) > 1 and p[1] == "00000000":
+            p = line.split()  # iface dest gateway flags refcnt use metric mask ...
+            if len(p) > 7 and p[1] == "00000000" and p[7] == "00000000":
                 names.add(p[0])
+    except OSError:
+        pass
+    try:
+        for line in read_file("/proc/net/ipv6_route").splitlines():
+            p = line.split()  # dest dest_prefix_len ... iface
+            if len(p) > 9 and p[0] == "0" * 32 and p[1] == "00" and p[9] != "lo":
+                names.add(p[9])
     except OSError:
         pass
     return names
@@ -150,20 +167,16 @@ def uptime_seconds():
 
 
 def static_info(scan_root):
-    """Collect the facts about this machine that the page shows in its header and scales."""
-    info = {"hostname": socket.gethostname()}
+    """Collect the facts about this machine that don't change while it is running."""
     u = os.uname()
-    info["kernel"] = u.release
-    info["arch"] = u.machine
-    info["os"] = u.sysname
+    info = {"version": VERSION, "kernel": u.release, "arch": u.machine, "os": u.sysname,
+            "cpu_count": os.cpu_count() or 1, "cpu_model": "", "disk_root": scan_root}
     try:
         for line in read_file("/etc/os-release").splitlines():
             if line.startswith("PRETTY_NAME="):
                 info["os"] = line.split("=", 1)[1].strip().strip('"')
     except OSError:
         pass
-    info["cpu_count"] = os.cpu_count() or 1
-    info["cpu_model"] = ""
     try:
         for line in read_file("/proc/cpuinfo").splitlines():
             if line.startswith("model name"):
@@ -171,139 +184,129 @@ def static_info(scan_root):
                 break
     except OSError:
         pass
-    m = read_meminfo()
-    info["mem_total"] = m.get("MemTotal", 0)
-    info["swap_total"] = m.get("SwapTotal", 0)
-    info["disk_total"] = fs_usage(scan_root)["total"]
-    info["disk_root"] = scan_root
-    info["net_ifaces"] = sorted(default_ifaces()) or ["(all)"]
-    info["disks"] = sorted(disk_devices())
-    info["interval"] = INTERVAL
     return info
 
 
 # --------------------------------------------------------------------------- #
-# History ring buffer (one array('d') per field keeps memory small)
+# History (one array('d') per field keeps memory small and sums fast)
 # --------------------------------------------------------------------------- #
 
+def round_column(name, values):
+    """Round one field's values so the JSON stays small."""
+    if name == "t":
+        return [round(v, 1) for v in values]
+    if name.startswith(("cpu", "disk_busy", "load")):
+        return [round(v, 2) for v in values]
+    return [int(v) for v in values]
+
+
 class History:
-    """Fixed-size, thread-safe ring buffer holding one row of FIELDS per sample."""
+    """Thread-safe store of the newest `capacity` samples, oldest first."""
+
+    TRIM = 512  # old samples are dropped this many at a time, which is cheaper than one by one
+
     def __init__(self, capacity):
-        """Allocate room for `capacity` samples."""
+        """Start empty; at most `capacity` samples (plus TRIM) are kept."""
         self.cap = capacity
-        self.cols = [array("d", bytes(8 * capacity)) for _ in FIELDS]
-        self.start = 0   # physical index of oldest sample
-        self.count = 0
-        self.lock = threading.Lock()
+        self.cols = [array("d") for _ in FIELDS]
+        self.lock = threading.Lock()       # guards cols
+        self.save_lock = threading.Lock()  # one save at a time
 
     def append(self, row):
-        """Add one sample, overwriting the oldest one when the buffer is full."""
+        """Add one sample, dropping the oldest ones once there are too many."""
         with self.lock:
-            if self.count < self.cap:
-                i = (self.start + self.count) % self.cap
-                self.count += 1
-            else:
-                i = self.start
-                self.start = (self.start + 1) % self.cap
+            times = self.cols[0]
+            if times and row[0] <= times[-1]:
+                # The clock was set back. Forget the samples from the "future" so
+                # times stay in order and recording carries on right away.
+                keep = bisect_left(times, row[0])
+                for c in self.cols:
+                    del c[keep:]
             for c, v in zip(self.cols, row):
-                c[i] = v
-
-    def _t(self, logical):
-        """Return the timestamp of the sample at logical position `logical` (0 = oldest)."""
-        return self.cols[0][(self.start + logical) % self.cap]
-
-    def _first_at_or_after(self, t):
-        """Binary-search the logical position of the first sample at or after time `t`."""
-        lo, hi = 0, self.count
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if self._t(mid) < t:
-                lo = mid + 1
-            else:
-                hi = mid
-        return lo
+                c.append(v)
+            if len(times) >= self.cap + self.TRIM:
+                for c in self.cols:
+                    del c[:-self.cap]
 
     def latest(self):
         """Return the newest sample as {field: value}, or None if there is none yet."""
         with self.lock:
-            if not self.count:
+            if not self.cols[0]:
                 return None
-            i = (self.start + self.count - 1) % self.cap
-            return {name: self.cols[k][i] for k, name in enumerate(FIELDS)}
+            return {name: c[-1] for name, c in zip(FIELDS, self.cols)}
 
-    def query(self, since, bucket):
-        """Columnar history from `since`, averaged into time-aligned buckets."""
-        out = {name: [] for name in FIELDS}
-        with self.lock:
-            first = self._first_at_or_after(since)
-            if bucket <= INTERVAL:
-                for li in range(first, self.count):
-                    i = (self.start + li) % self.cap
-                    for k, name in enumerate(FIELDS):
-                        out[name].append(self.cols[k][i])
-            else:
-                nf = len(FIELDS)
-                cur_key = None
-                acc = [0.0] * nf
-                n = 0
+    def query(self, since, bucket=0):
+        """Return {field: [values]} from time `since` on.
 
-                def flush():
-                    """Write the finished bucket's averages to the output."""
-                    out["t"].append(cur_key)
-                    for k in range(1, nf):
-                        out[FIELDS[k]].append(acc[k] / n)
+        bucket=0 returns every sample. Otherwise samples are averaged into
+        clock-aligned buckets of that many seconds, with "_max" columns added.
+        """
+        with self.lock:  # copy what is needed, then work on it without blocking the sampler
+            first = bisect_left(self.cols[0], since)
+            cols = [c[first:] for c in self.cols]
+        if not bucket:
+            return {name: round_column(name, c) for name, c in zip(FIELDS, cols)}
 
-                for li in range(first, self.count):
-                    i = (self.start + li) % self.cap
-                    key = math.floor(self.cols[0][i] / bucket) * bucket
-                    if key != cur_key:
-                        if n:
-                            flush()
-                        cur_key, acc, n = key, [0.0] * nf, 0
-                    for k in range(1, nf):
-                        acc[k] += self.cols[k][i]
-                    n += 1
-                if n:
-                    flush()
-        # round to keep JSON small
-        for name in FIELDS:
-            if name == "t":
-                out[name] = [round(v, 1) for v in out[name]]
-            elif name.startswith(("cpu", "disk_busy", "load")):
-                out[name] = [round(v, 2) for v in out[name]]
-            else:
-                out[name] = [int(v) for v in out[name]]
+        times = cols[0]
+        starts, spans = [], []
+        a = 0
+        while a < len(times):
+            start = math.floor(times[a] / bucket) * bucket
+            b = max(a + 1, bisect_left(times, start + bucket, a))
+            starts.append(start)
+            spans.append((a, b))
+            a = b
+        out = {"t": round_column("t", starts)}
+        for name, c in zip(FIELDS[1:], cols[1:]):
+            parts = [c[a:b] for a, b in spans]
+            out[name] = round_column(name, [sum(p) / len(p) for p in parts])
+            if name in PEAK_FIELDS:
+                out[name + "_max"] = round_column(name, [max(p) for p in parts])
         return out
 
     def save(self, path):
-        """Write all samples to `path`, atomically, as gzipped JSON."""
-        with self.lock:
-            data = {"fields": FIELDS, "rows": []}
-            for li in range(self.count):
-                i = (self.start + li) % self.cap
-                data["rows"].append([c[i] for c in self.cols])
-        tmp = path + ".tmp"
-        with gzip.open(tmp, "wt") as f:
-            json.dump(data, f, separators=(",", ":"))
-        os.replace(tmp, path)
+        """Write all samples to `path`, atomically.
+
+        The file is gzipped: one line of JSON describing the columns, then each
+        column's raw doubles.
+        """
+        with self.save_lock:
+            with self.lock:
+                count = len(self.cols[0])
+                blobs = [c.tobytes() for c in self.cols]
+            head = json.dumps({"fields": FIELDS, "count": count, "order": sys.byteorder})
+            tmp = path + ".tmp"
+            with gzip.open(tmp, "wb", 1) as f:
+                f.write(head.encode() + b"\n")
+                for blob in blobs:
+                    f.write(blob)
+            os.replace(tmp, path)
 
     def load(self, path, retention):
-        """Read samples newer than `retention` seconds from `path`; return how many were kept."""
-        try:
-            with gzip.open(path, "rt") as f:
-                data = json.load(f)
-        except (OSError, ValueError, EOFError):
-            return 0
-        names = data.get("fields", [])
-        cutoff = time.time() - retention
-        n = 0
-        for r in data.get("rows", []):
-            row = dict(zip(names, r))
-            if row.get("t", 0) < cutoff:
-                continue
-            self.append([float(row.get(name, 0.0)) for name in FIELDS])
-            n += 1
-        return n
+        """Read the samples from the last `retention` seconds; return how many were kept."""
+        with gzip.open(path, "rb") as f:
+            head = json.loads(f.readline())
+            if "rows" in head:  # version 1.0 saved everything as one line of JSON
+                saved = dict(zip(head["fields"], zip(*head["rows"])))
+            else:
+                saved = {}
+                for name in head["fields"]:
+                    col = array("d")
+                    col.frombytes(f.read(8 * head["count"]))
+                    if head["order"] != sys.byteorder:
+                        col.byteswap()
+                    saved[name] = col
+        now = time.time()
+        times = saved.get("t", ())
+        a = bisect_left(times, now - retention)
+        b = bisect_left(times, now)
+        blank = [0.0] * (b - a)  # for fields the file doesn't have
+        cols = [array("d", saved[name][a:b] if name in saved else blank) for name in FIELDS]
+        if any(len(c) != b - a for c in cols):
+            raise ValueError("columns have different lengths")
+        with self.lock:
+            self.cols = cols
+        return b - a
 
 
 # --------------------------------------------------------------------------- #
@@ -311,93 +314,104 @@ class History:
 # --------------------------------------------------------------------------- #
 
 class Sampler(threading.Thread):
-    """Background thread that records one sample every INTERVAL seconds."""
-    def __init__(self, history, scan_root):
-        """Remember where to store samples and find the interfaces and disks to watch."""
+    """Background thread that records one sample every `interval` seconds."""
+
+    REFRESH = 20  # look for changed network routes and disks every this many samples
+
+    def __init__(self, history, scan_root, interval):
+        """Remember where to store samples and take the first counter readings."""
         super().__init__(daemon=True)
         self.h = history
         self.root = scan_root
+        self.interval = interval
+        self.info = static_info(scan_root)  # replaced, never modified, so readers need no lock
         self.ifaces = default_ifaces()
         self.devs = disk_devices()
-        self.stop_evt = threading.Event()
+        self.prev_cpu = read_cpu()
+        self.prev_net = read_net(self.ifaces)
+        self.prev_disk = read_disks(self.devs)
+        self.prev_mono = time.monotonic()
+        self.update_info(read_meminfo(), fs_usage(scan_root))
+
+    def update_info(self, mem, fs):
+        """Refresh the parts of `info` that can change, such as swap being added."""
+        self.info = dict(self.info, hostname=socket.gethostname(),
+                         mem_total=mem.get("MemTotal", 0), swap_total=mem.get("SwapTotal", 0),
+                         disk_total=fs["total"], net_ifaces=sorted(self.ifaces) or ["(all)"],
+                         disks=sorted(self.devs))
 
     def run(self):
-        """Sample forever: turn the change in each kernel counter into a rate and store it."""
-        prev_cpu = read_cpu()
-        prev_net = read_net(self.ifaces)
-        prev_disk = read_disks(self.devs)
-        prev_mono = time.monotonic()
-        iface_refresh = 0
-        while not self.stop_evt.is_set():
-            # sleep until the next 3 s boundary of wall-clock time
+        """Take a sample at every multiple of `interval` on the clock, forever."""
+        step = self.interval
+        last = 0
+        ticks = 0
+        while True:
             now = time.time()
-            nxt = (math.floor(now / INTERVAL) + 1) * INTERVAL
-            if self.stop_evt.wait(nxt - now):
-                break
+            due = (math.floor(now / step) + 1) * step
+            if due == last:  # woke a hair early; don't sample the same moment twice
+                due += step
+            time.sleep(due - now)
+            last = due
+            ticks += 1
             try:
-                iface_refresh += 1
-                if iface_refresh >= 100:  # pick up route / disk changes every ~5 min
-                    iface_refresh = 0
-                    new_if = default_ifaces()
-                    if new_if != self.ifaces:
-                        self.ifaces = new_if
-                        prev_net = read_net(self.ifaces)
-                    self.devs = disk_devices()
-
-                mono = time.monotonic()
-                dt = max(mono - prev_mono, 0.001)
-                prev_mono = mono
-
-                cpu = read_cpu()
-                d = [a - b for a, b in zip(cpu, prev_cpu)]
-                prev_cpu = cpu
-                tot = sum(d) or 1
-                user = 100.0 * (d[0] + d[1]) / tot
-                system = 100.0 * (d[2] + d[5] + d[6]) / tot
-                idle = 100.0 * d[3] / tot
-                iowait = 100.0 * d[4] / tot
-                steal = 100.0 * d[7] / tot
-                busy = max(0.0, 100.0 - idle - iowait)
-
-                m = read_meminfo()
-                total = m.get("MemTotal", 0)
-                free = m.get("MemFree", 0)
-                cache = m.get("Buffers", 0) + m.get("Cached", 0) + m.get("SReclaimable", 0)
-                used = max(0, total - free - cache)
-                avail = m.get("MemAvailable", free)
-                swap_used = max(0, m.get("SwapTotal", 0) - m.get("SwapFree", 0))
-
-                rx, tx = read_net(self.ifaces)
-                net_rx = max(0, rx - prev_net[0]) / dt
-                net_tx = max(0, tx - prev_net[1]) / dt
-                prev_net = (rx, tx)
-
-                disks = read_disks(self.devs)
-                rd = wr = 0
-                busy_ms = 0
-                for dev, (r, w, ticks) in disks.items():
-                    p = prev_disk.get(dev)
-                    if p:
-                        rd += max(0, r - p[0])
-                        wr += max(0, w - p[1])
-                        busy_ms = max(busy_ms, max(0, ticks - p[2]))
-                prev_disk = disks
-                disk_busy = min(100.0, busy_ms / (dt * 10.0))
-
-                fs = fs_usage(self.root)
-                load1 = os.getloadavg()[0]
-
-                last = self.h.latest()
-                if last and nxt <= last["t"]:
-                    continue  # wall clock went backwards; skip until it passes the last sample
-                self.h.append([
-                    round(nxt, 1), busy, user, system, iowait, steal,
-                    used, cache, avail, swap_used,
-                    net_rx, net_tx, rd * 512 / dt, wr * 512 / dt, disk_busy,
-                    fs["used"], load1,
-                ])
+                if ticks % self.REFRESH == 0 or not self.ifaces:
+                    self.refresh_devices()
+                self.h.append(self.sample(round(due, 1)))
             except Exception as e:  # never let the sampler die
-                print("sampler error:", repr(e), file=sys.stderr, flush=True)
+                log("sampler error:", repr(e))
+
+    def refresh_devices(self):
+        """Pick up network route and disk changes (at boot the route can arrive late)."""
+        ifaces = default_ifaces()
+        if ifaces != self.ifaces:
+            self.ifaces = ifaces
+            self.prev_net = read_net(ifaces)
+        self.devs = disk_devices()
+
+    def sample(self, t):
+        """Turn the change in each kernel counter into rates; return a row of FIELDS."""
+        mono = time.monotonic()
+        dt = max(mono - self.prev_mono, 0.001)
+        self.prev_mono = mono
+
+        cpu = read_cpu()
+        d = [max(0, a - b) for a, b in zip(cpu, self.prev_cpu)]
+        self.prev_cpu = cpu
+        pct = 100.0 / (sum(d) or 1)
+        user = pct * (d[0] + d[1])
+        system = pct * (d[2] + d[5] + d[6])
+        steal = pct * d[7]
+
+        m = read_meminfo()
+        free = m.get("MemFree", 0)
+        cache = m.get("Buffers", 0) + m.get("Cached", 0) + m.get("SReclaimable", 0)
+        used = max(0, m.get("MemTotal", 0) - free - cache)
+        swap_used = max(0, m.get("SwapTotal", 0) - m.get("SwapFree", 0))
+
+        net = read_net(self.ifaces)
+        net_rx = max(0, net[0] - self.prev_net[0]) / dt
+        net_tx = max(0, net[1] - self.prev_net[1]) / dt
+        self.prev_net = net
+
+        disks = read_disks(self.devs)
+        sectors_read = sectors_written = busy_ms = 0
+        for dev, now in disks.items():
+            before = self.prev_disk.get(dev)
+            if before:
+                sectors_read += max(0, now[0] - before[0])
+                sectors_written += max(0, now[1] - before[1])
+                busy_ms = max(busy_ms, now[2] - before[2])
+        self.prev_disk = disks
+
+        fs = fs_usage(self.root)
+        self.update_info(m, fs)
+        return [
+            t, user + system + steal, user, system, pct * d[4], steal,
+            used, cache, m.get("MemAvailable", free), swap_used,
+            net_rx, net_tx, sectors_read * 512 / dt, sectors_written * 512 / dt,
+            min(100.0, busy_ms / (dt * 10.0)),
+            fs["used"], os.getloadavg()[0],
+        ]
 
 
 # --------------------------------------------------------------------------- #
@@ -420,10 +434,12 @@ class Scanner:
         if self.state_path and os.path.exists(self.state_path):
             try:
                 with open(self.state_path, "rb") as f:
-                    self.result_gz = f.read()
-                self.result_meta = json.loads(gzip.decompress(self.result_gz))["meta"]
-            except Exception:
-                self.result_gz = None
+                    blob = f.read()
+                meta = json.loads(gzip.decompress(blob))["meta"]
+                if meta["root"] == root:  # otherwise --root was changed; scan the new one
+                    self.result_gz, self.result_meta = blob, meta
+            except Exception as e:
+                log("ignoring unreadable saved scan:", repr(e))
 
     def start(self):
         """Start a scan in the background; return False if one is already running."""
@@ -478,19 +494,18 @@ class Scanner:
                 with open(tmp, "wb") as f:
                     f.write(blob)
                 os.replace(tmp, self.state_path)
-            print("scan done: %d files, %.1fs, %d unreadable" % (files, meta["duration"], self.errors),
-                  file=sys.stderr, flush=True)
+            log("scan done: %d files, %.1fs, %d unreadable" % (files, meta["duration"], self.errors))
         except Exception as e:
-            print("scan error:", repr(e), file=sys.stderr, flush=True)
+            log("scan error:", repr(e))
         finally:
             self.seen = set()
             self.running = False
 
     def _scan(self, path):
         """Recursively measure `path`; return (bytes, file count, child nodes)."""
-        total = files = 0
+        total = files = own_files = own_bytes = 0
         kids = []
-        small_s = small_n = 0
+        small_s = small_n = 0  # items too small to show, folded into one block
         try:
             it = os.scandir(path)
         except OSError:
@@ -515,14 +530,14 @@ class Scanner:
                     node = {"n": e.name, "s": s, "f": f, "c": sub} if s >= self.thresh else None
                 else:
                     if st.st_nlink > 1:
-                        key = (st.st_dev, st.st_ino)
-                        if key in self.seen:
+                        key = st.st_ino if st.st_dev == self.dev else (st.st_dev, st.st_ino)
+                        if key in self.seen:  # another name for a file already counted
                             continue
                         self.seen.add(key)
                     s, f = st.st_blocks * 512, 1
                     node = {"n": e.name, "s": s} if s >= self.thresh else None
-                    self.progress["files"] += 1
-                    self.progress["bytes"] += s
+                    own_files += 1
+                    own_bytes += s
                 total += s
                 files += f
                 if node is not None:
@@ -530,6 +545,8 @@ class Scanner:
                 else:
                     small_s += s
                     small_n += 1
+        self.progress["files"] += own_files
+        self.progress["bytes"] += own_bytes
         if small_n:
             kids.append({"n": "%d smaller item%s" % (small_n, "" if small_n == 1 else "s"),
                          "s": small_s, "o": 1})
@@ -541,170 +558,255 @@ class Scanner:
 # HTTP
 # --------------------------------------------------------------------------- #
 
+def number(q, name, default):
+    """Return query parameter `name` as a finite float; ValueError if it isn't one."""
+    v = float(q.get(name, [default])[0])
+    if not math.isfinite(v):
+        raise ValueError(name)
+    return v
+
+
 def make_handler(app):
     """Build the HTTP handler class, bound to `app`."""
+
     class Handler(BaseHTTPRequestHandler):
         """Serves the page and the JSON API."""
-        server_version = "sysdash/1.0"
+
+        server_version = "sysdash/" + VERSION
+        timeout = 30  # seconds before giving up on a stalled client
 
         def log_message(self, fmt, *args):
-            """Silence the default per-request logging."""
-            pass  # Apache already logs requests
+            """Silence the default per-request logging; Apache already logs requests."""
 
-        def _send(self, code, body, ctype="application/json", gz=False):
-            """Send a complete response, gzipping or unzipping the body to suit the client."""
-            if isinstance(body, str):
-                body = body.encode()
+        def send_body(self, code, body, ctype="application/json", gz=False, etag=None):
+            """Send a complete response, gzipping or unzipping the body to suit the client.
+
+            With an `etag`, the browser may keep a copy, and gets a short 304
+            reply instead of the body while that copy is still current.
+            """
+            if etag and etag in self.headers.get("If-None-Match", ""):
+                code, body, gz = 304, b"", False
             accepts_gz = "gzip" in self.headers.get("Accept-Encoding", "")
-            if not gz and accepts_gz and len(body) > 1400:
-                body, gz = gzip.compress(body, 5), True
-            elif gz and not accepts_gz:
+            if gz and not accepts_gz:
                 body, gz = gzip.decompress(body), False
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if gz:
-                self.send_header("Content-Encoding", "gzip")
-            self.end_headers()
-            self.wfile.write(body)
+            elif not gz and accepts_gz and len(body) > 1400:
+                body, gz = gzip.compress(body, 5), True
+            try:
+                self.send_response(code)
+                if code != 304:
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, no-cache" if etag else "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Vary", "Accept-Encoding")
+                if etag:
+                    self.send_header("ETag", etag)
+                if gz:
+                    self.send_header("Content-Encoding", "gzip")
+                self.end_headers()
+                self.wfile.write(body)
+            except (ConnectionError, TimeoutError):
+                self.close_connection = True  # the browser went away; nothing to do
 
-        def _json(self, obj, code=200):
+        def send_json(self, obj, code=200):
             """Send `obj` as compact JSON."""
-            self._send(code, json.dumps(obj, separators=(",", ":")))
+            self.send_body(code, json.dumps(obj, separators=(",", ":")).encode())
+
+        def history(self, q):
+            """Return the history asked for by the range, bucket and since parameters."""
+            bucket = number(q, "bucket", 0)
+            start = max(number(q, "since", 0), time.time() - number(q, "range", 900))
+            if bucket <= app.sampler.interval:
+                bucket = 0
+            else:
+                start = math.floor(start / bucket) * bucket
+            return {"bucket": bucket, "data": app.history.query(start, bucket)}
+
+        def live(self, q):
+            """Return the current stats, plus history if a range was asked for."""
+            out = {"info": dict(app.sampler.info, interval=app.sampler.interval,
+                                retention_hours=app.retention_hours),
+                   "uptime": uptime_seconds(), "now": time.time(),
+                   "sample": app.history.latest(), "fs": fs_usage(app.scanner.root),
+                   "load": os.getloadavg(), "scan": app.scanner.status()}
+            if "range" in q:
+                out["history"] = self.history(q)
+            return out
 
         def do_GET(self):
             """Handle GET: the page, live stats, history, and scan results."""
             u = urlparse(self.path)
             q = parse_qs(u.query)
             p = u.path.rstrip("/") or "/"
-            if p in ("/", "/index.html"):
-                try:
-                    with open(app.index_path, "rb") as f:
-                        self._send(200, f.read(), "text/html; charset=utf-8")
-                except OSError:
-                    self._send(404, "index.html not found", "text/plain")
-            elif p == "/api/live":
-                self._json({"info": app.info, "uptime": uptime_seconds(),
-                            "now": time.time(), "sample": app.history.latest(),
-                            "fs": fs_usage(app.scan_root),
-                            "load": os.getloadavg(),
-                            "scan": app.scanner.status()})
-            elif p == "/api/history":
-                try:
-                    rng = float(q.get("range", ["900"])[0])
-                    bucket = max(INTERVAL, float(q.get("bucket", [str(INTERVAL)])[0]))
-                    since = float(q.get("since", ["0"])[0])
-                except ValueError:
-                    return self._json({"error": "bad params"}, 400)
-                start = max(since, time.time() - rng)
-                if bucket > INTERVAL:
-                    start = math.floor(start / bucket) * bucket
-                self._json({"bucket": bucket, "data": app.history.query(start, bucket)})
-            elif p == "/api/scan":
-                if app.scanner.result_gz is None:
-                    self._json({"meta": None, "tree": None, "scan": app.scanner.status()})
+            try:
+                if p in ("/", "/index.html"):
+                    try:
+                        body, etag = app.page()
+                    except OSError:
+                        return self.send_body(404, b"index.html not found", "text/plain")
+                    self.send_body(200, body, "text/html; charset=utf-8", gz=True, etag=etag)
+                elif p == "/api/live":
+                    self.send_json(self.live(q))
+                elif p == "/api/history":
+                    self.send_json(self.history(q))
+                elif p == "/api/scan":
+                    blob, meta = app.scanner.result_gz, app.scanner.result_meta
+                    if blob is None or meta is None:
+                        self.send_json({"meta": None, "tree": None, "scan": app.scanner.status()})
+                    else:
+                        self.send_body(200, blob, gz=True, etag='W/"%s"' % meta["finished"])
+                elif p == "/api/scan/status":
+                    self.send_json(app.scanner.status())
                 else:
-                    self._send(200, app.scanner.result_gz, gz=True)
-            elif p == "/api/scan/status":
-                self._json(app.scanner.status())
-            else:
-                self._json({"error": "not found"}, 404)
+                    self.send_json({"error": "not found"}, 404)
+            except (ValueError, OverflowError):
+                self.send_json({"error": "bad params"}, 400)
 
         def do_POST(self):
             """Handle POST /api/scan: start a rescan."""
-            p = urlparse(self.path).path.rstrip("/")
-            if p == "/api/scan":
-                meta = app.scanner.result_meta
-                if meta and time.time() - meta.get("finished", 0) < 30:
-                    return self._json({"started": False, "reason": "scanned under 30 s ago"})
-                self._json({"started": app.scanner.start()})
-            else:
-                self._json({"error": "not found"}, 404)
+            if urlparse(self.path).path.rstrip("/") != "/api/scan":
+                return self.send_json({"error": "not found"}, 404)
+            meta = app.scanner.result_meta
+            if meta and 0 <= time.time() - meta["finished"] < 30:
+                return self.send_json({"started": False, "reason": "already scanned in the last 30 s"})
+            self.send_json({"started": app.scanner.start()})
 
     return Handler
 
 
+# --------------------------------------------------------------------------- #
+# Putting it together
+# --------------------------------------------------------------------------- #
+
 class App:
-    """Plain holder for the objects the HTTP handler needs."""
-    pass
+    """Owns the history, sampler and scanner, and the files they are saved in."""
+
+    def __init__(self, args):
+        """Load saved state and prepare everything; nothing runs until start()."""
+        state_dir = args.state_dir.split(":")[0]
+        try:
+            os.makedirs(state_dir, exist_ok=True)
+        except OSError as e:
+            log("can't use %s, so history won't survive a restart: %s" % (state_dir, e))
+            state_dir = None
+        self.state_dir = state_dir
+        self.index_path = os.path.join(args.www, "index.html")
+        self.page_cache = None  # (mtime, gzipped page, etag)
+        self.retention_hours = args.retention_hours
+        self.scan_every = args.scan_every_hours * 3600
+        self.history = History(int(args.retention_hours * 3600 / args.interval) + 1)
+        self.load_history()
+        self.sampler = Sampler(self.history, args.root, args.interval)
+        self.scanner = Scanner(args.root, state_dir, args.scan_nodes)
+
+    def start(self):
+        """Start sampling and the background chores."""
+        self.sampler.start()
+        threading.Thread(target=self.housekeeping, daemon=True).start()
+
+    def load_history(self):
+        """Load saved history, falling back to the file version 1.0 wrote."""
+        for name in ("history.bin.gz", "history.json.gz"):
+            path = os.path.join(self.state_dir or "", name)
+            if not self.state_dir or not os.path.exists(path):
+                continue
+            try:
+                log("loaded %d history samples" % self.history.load(path, self.retention_hours * 3600))
+                return
+            except Exception as e:  # a damaged file must not stop the service from starting
+                log("ignoring unreadable %s: %r" % (name, e))
+
+    def save_history(self):
+        """Save history, then remove the file version 1.0 wrote, which is now out of date."""
+        if not self.state_dir:
+            return
+        try:
+            self.history.save(os.path.join(self.state_dir, "history.bin.gz"))
+            old = os.path.join(self.state_dir, "history.json.gz")
+            if os.path.exists(old):
+                os.remove(old)
+        except OSError as e:
+            log("history save failed:", e)
+
+    def housekeeping(self):
+        """Thread body: save history every 5 minutes and start scans when they are due."""
+        last_save = time.monotonic()
+        while True:
+            if self.scan_due():
+                self.scanner.start()
+            time.sleep(15)
+            if time.monotonic() - last_save >= 300:
+                self.save_history()
+                last_save = time.monotonic()
+
+    def scan_due(self):
+        """Return whether it is time for an automatic scan (always, if there is no result yet)."""
+        now = time.time()
+        if self.scanner.running or 0 <= now - self.scanner.last_attempt < 600:
+            return False  # busy, or the last try was recent and may have failed
+        meta = self.scanner.result_meta
+        if not meta:
+            return self.scan_every > 0 or not self.scanner.last_attempt
+        return self.scan_every > 0 and abs(now - meta["finished"]) > self.scan_every
+
+    def page(self):
+        """Return (gzipped page, etag), rereading the file only when it has changed."""
+        mtime = os.stat(self.index_path).st_mtime_ns
+        cached = self.page_cache
+        if not cached or cached[0] != mtime:
+            with open(self.index_path, "rb") as f:
+                body = f.read()
+            etag = 'W/"%s"' % hashlib.sha256(body).hexdigest()[:16]
+            cached = self.page_cache = (mtime, gzip.compress(body, 9), etag)
+        return cached[1:]
 
 
-def main():
-    """Parse options, start the sampler, scanner and web server, and run until stopped."""
+def parse_args():
+    """Define and read the command-line options."""
+    here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description="sysdash system dashboard backend")
+    ap.add_argument("--version", action="version", version="sysdash " + VERSION)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--root", default="/", help="filesystem to measure and scan (default /)")
-    ap.add_argument("--retention-hours", type=float, default=24.0)
+    ap.add_argument("--interval", type=float, default=3.0,
+                    help="seconds between samples (default 3, minimum 1)")
+    ap.add_argument("--retention-hours", type=float, default=24.0,
+                    help="how much history to keep (default 24)")
     ap.add_argument("--scan-every-hours", type=float, default=6.0,
                     help="automatic rescan interval; 0 = only on demand")
     ap.add_argument("--scan-nodes", type=int, default=12000,
                     help="approximate treemap detail (more = finer, heavier page)")
     ap.add_argument("--state-dir", default=os.environ.get("STATE_DIRECTORY", "/var/lib/sysdash"))
-    ap.add_argument("--www", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "www"))
+    ap.add_argument("--www", default=os.path.join(here, "www"))
     args = ap.parse_args()
-    sys.setrecursionlimit(20000)
+    if not args.interval >= 1:
+        ap.error("--interval must be at least 1")
+    if not 0 < args.retention_hours < math.inf:
+        ap.error("--retention-hours must be more than 0")
+    if args.scan_nodes < 1:
+        ap.error("--scan-nodes must be at least 1")
+    return args
 
-    state_dir = args.state_dir.split(":")[0]
-    try:
-        os.makedirs(state_dir, exist_ok=True)
-    except OSError:
-        state_dir = None
-    hist_path = os.path.join(state_dir, "history.json.gz") if state_dir else None
 
-    app = App()
-    app.scan_root = args.root
-    app.index_path = os.path.join(args.www, "index.html")
-    app.info = static_info(args.root)
-    retention = args.retention_hours * 3600
-    app.history = History(int(retention / INTERVAL) + 10)
-    if hist_path:
-        n = app.history.load(hist_path, retention)
-        print("loaded %d history samples" % n, file=sys.stderr, flush=True)
-    app.scanner = Scanner(args.root, state_dir, args.scan_nodes)
-
-    sampler = Sampler(app.history, args.root)
-    sampler.start()
-
-    def housekeeping():
-        """Thread body: save history every 5 minutes and start scans when they are due."""
-        last_save = time.time()
-        while True:
-            time.sleep(15)
-            now = time.time()
-            if hist_path and now - last_save >= 300:
-                try:
-                    app.history.save(hist_path)
-                except OSError as e:
-                    print("history save failed:", e, file=sys.stderr, flush=True)
-                last_save = now
-            meta = app.scanner.result_meta
-            if args.scan_every_hours > 0 and not app.scanner.running and now - app.scanner.last_attempt > 600:
-                if not meta or now - meta.get("finished", 0) > args.scan_every_hours * 3600:
-                    app.scanner.start()
-
-    threading.Thread(target=housekeeping, daemon=True).start()
-    if not app.scanner.result_meta:
-        app.scanner.start()
-
+def main():
+    """Start everything, serve until told to stop, then save history."""
+    args = parse_args()
+    sys.setrecursionlimit(20000)  # the scanner recurses once per folder level
+    app = App(args)
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     srv.daemon_threads = True
 
-    def shutdown(*_):
-        """Signal handler: save history, then stop the web server."""
-        if hist_path:
-            try:
-                app.history.save(hist_path)
-            except OSError:
-                pass
+    def stop(*_):
+        """Signal handler: ask the server to stop, from a thread because shutdown() blocks."""
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
-    print("sysdash listening on http://%s:%d" % (args.host, args.port), file=sys.stderr, flush=True)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    app.start()
+    log("sysdash %s listening on http://%s:%d" % (VERSION, args.host, args.port))
     srv.serve_forever()
+    app.save_history()
 
 
 if __name__ == "__main__":

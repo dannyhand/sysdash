@@ -6,6 +6,7 @@ __pycache__/
 *.htpasswd
 .htpasswd
 history.json.gz
+history.bin.gz
 scan.json.gz
 *.tmp
 
