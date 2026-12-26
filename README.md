@@ -19,10 +19,11 @@ and uptime, with 24-hour history, in 3-second intervals (both adjustable). It al
 ## Install
 
 ```bash
-scp -r sysdash/ ubuntu@your-server:~
-ssh ubuntu@your-server
+git clone https://github.com/dannyhand/sysdash
 cd sysdash && sudo ./install.sh
 ```
+
+To upgrade, run `git pull && sudo ./install.sh`. Your password, history and options are kept.
 
 Then open `https://<your-domain>/dashboard/`. Use HTTPS, because Basic auth sends the
 password with every request. The conf is global, so `/dashboard/` works on every site
@@ -34,21 +35,22 @@ Apache serves. To limit it to one site, delete it from conf-enabled
 | Panel | Source |
 |---|---|
 | CPU | `/proc/stat`. "steal" is time the hypervisor took back. On a Lightsail burstable instance, steal climbing means you've run out of CPU burst credits. |
-| Memory | Same definitions as `free`. Used + buff/cache + free = total. |
+| Memory | Used + buff/cache + free = total. |
 | Network | The interface with the default route (usually `eth0` / `ens5`). |
 | Disk throughput / busy | `/proc/diskstats`. Busy is the share of time the disk had I/O in flight. |
 | Disk space map | Allocated size of every file on `/`, scanned in the background every 6 h or when you press **Rescan**. Items under ~1/12000 of used space are grouped into "N smaller items" blocks to keep the page light. Hard links are counted once. Other mounted filesystems are skipped. |
 
-History is kept for 24 hours. Ranges of 1 hour or more are averaged into buckets, so
-short spikes are smoothed. Use 5m or 15m to see every 3-second sample. History is
-saved to `/var/lib/sysdash` and survives restarts.
+History is kept for 24 hours. Use 5m or 15m to see every 3-second sample. Longer ranges
+show averages, with a faint line for the highest CPU and disk-busy sample and peaks for
+network and disk in the tooltip. History is saved to `/var/lib/sysdash` and survives restarts.
 
 ## Options
 
-Edit `ExecStart` in `/etc/systemd/system/sysdash.service`, then run
-`sudo systemctl daemon-reload && sudo systemctl restart sysdash`:
+Set `SYSDASH_OPTS` in `/etc/default/sysdash`, then run `sudo systemctl restart sysdash`:
 
-- `--retention-hours 24`: how much history to keep. RAM cost is about 0.5 MB per hour.
+- `--interval 3`: seconds between samples.
+- `--retention-hours 24`: how much history to keep, about 4 MB of RAM per day. Above 24, the
+  page adds 3d, 7d and 30d ranges.
 - `--scan-every-hours 6`: how often to rescan automatically. `0` means only when you press Rescan.
 - `--scan-nodes 12000`: treemap detail.
 - `--root /`: which filesystem to measure and map.
@@ -66,7 +68,7 @@ sudo htpasswd -B /etc/apache2/sysdash.htpasswd anotheruser   # add or change a l
 ```bash
 sudo a2disconf sysdash && sudo systemctl reload apache2
 sudo systemctl disable --now sysdash
-sudo rm -rf /opt/sysdash /var/lib/sysdash /etc/systemd/system/sysdash.service \
+sudo rm -rf /opt/sysdash /var/lib/sysdash /etc/systemd/system/sysdash.service /etc/default/sysdash \
             /etc/apache2/conf-available/sysdash.conf /etc/apache2/sysdash.htpasswd
 sudo userdel sysdash
 ```

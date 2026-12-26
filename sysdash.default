@@ -1,0 +1,9 @@
+# Options for sysdash. After a change: sudo systemctl restart sysdash
+#
+#   --interval 3           seconds between samples (minimum 1)
+#   --retention-hours 24   how much history to keep
+#   --scan-every-hours 6   automatic disk scans; 0 = only when you press Rescan
+#   --scan-nodes 12000     detail of the disk map
+#   --root /               filesystem to measure and map
+#
+SYSDASH_OPTS=""

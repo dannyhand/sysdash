@@ -4,7 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /opt/sysdash/sysdash.py --host 127.0.0.1 --port 8765 --root /
+# Your options go in /etc/default/sysdash, which upgrades leave alone.
+EnvironmentFile=-/etc/default/sysdash
+ExecStart=/usr/bin/python3 /opt/sysdash/sysdash.py $SYSDASH_OPTS
 Restart=on-failure
 RestartSec=5
 
@@ -19,11 +21,20 @@ NoNewPrivileges=yes
 
 # History + last scan live in /var/lib/sysdash
 StateDirectory=sysdash
+StateDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=read-only
 ProtectKernelTunables=yes
+ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# It only ever talks to Apache on this machine, so block everything else.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 # Keep the disk scan from getting in the way of your sites
 IOSchedulingClass=idle
