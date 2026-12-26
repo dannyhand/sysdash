@@ -54,11 +54,13 @@ FIDX = {name: i for i, name in enumerate(FIELDS)}
 # --------------------------------------------------------------------------- #
 
 def read_file(path):
+    """Return the whole text of a file."""
     with open(path, "r") as f:
         return f.read()
 
 
 def read_cpu():
+    """Return the 8 cumulative CPU counters (in ticks) from the total line of /proc/stat."""
     line = read_file("/proc/stat").split("\n", 1)[0].split()
     v = [int(x) for x in line[1:9]]  # user nice system idle iowait irq softirq steal
     while len(v) < 8:
@@ -67,6 +69,7 @@ def read_cpu():
 
 
 def read_meminfo():
+    """Return /proc/meminfo as {name: bytes}."""
     out = {}
     for line in read_file("/proc/meminfo").splitlines():
         k, _, rest = line.partition(":")
@@ -77,6 +80,7 @@ def read_meminfo():
 
 
 def default_ifaces():
+    """Return the names of the interfaces that carry a default route."""
     names = set()
     try:
         for line in read_file("/proc/net/route").splitlines()[1:]:
@@ -89,6 +93,7 @@ def default_ifaces():
 
 
 def read_net(ifaces):
+    """Return total (bytes received, bytes sent) since boot, over `ifaces` or all but lo."""
     rx = tx = 0
     for line in read_file("/proc/net/dev").splitlines()[2:]:
         name, _, rest = line.partition(":")
@@ -105,6 +110,7 @@ def read_net(ifaces):
 
 
 def disk_devices():
+    """Return the names of the physical disks, skipping loop, RAM and mapped devices."""
     devs = []
     try:
         for name in os.listdir("/sys/block"):
@@ -128,6 +134,7 @@ def read_disks(devs):
 
 
 def fs_usage(path):
+    """Return total, used and available bytes, and % used, of the filesystem holding `path`."""
     s = os.statvfs(path)
     total = s.f_blocks * s.f_frsize
     free = s.f_bfree * s.f_frsize
@@ -138,10 +145,12 @@ def fs_usage(path):
 
 
 def uptime_seconds():
+    """Return the seconds since boot."""
     return float(read_file("/proc/uptime").split()[0])
 
 
 def static_info(scan_root):
+    """Collect the facts about this machine that the page shows in its header and scales."""
     info = {"hostname": socket.gethostname()}
     u = os.uname()
     info["kernel"] = u.release
@@ -178,7 +187,9 @@ def static_info(scan_root):
 # --------------------------------------------------------------------------- #
 
 class History:
+    """Fixed-size, thread-safe ring buffer holding one row of FIELDS per sample."""
     def __init__(self, capacity):
+        """Allocate room for `capacity` samples."""
         self.cap = capacity
         self.cols = [array("d", bytes(8 * capacity)) for _ in FIELDS]
         self.start = 0   # physical index of oldest sample
@@ -186,6 +197,7 @@ class History:
         self.lock = threading.Lock()
 
     def append(self, row):
+        """Add one sample, overwriting the oldest one when the buffer is full."""
         with self.lock:
             if self.count < self.cap:
                 i = (self.start + self.count) % self.cap
@@ -197,9 +209,11 @@ class History:
                 c[i] = v
 
     def _t(self, logical):
+        """Return the timestamp of the sample at logical position `logical` (0 = oldest)."""
         return self.cols[0][(self.start + logical) % self.cap]
 
     def _first_at_or_after(self, t):
+        """Binary-search the logical position of the first sample at or after time `t`."""
         lo, hi = 0, self.count
         while lo < hi:
             mid = (lo + hi) // 2
@@ -210,6 +224,7 @@ class History:
         return lo
 
     def latest(self):
+        """Return the newest sample as {field: value}, or None if there is none yet."""
         with self.lock:
             if not self.count:
                 return None
@@ -233,6 +248,7 @@ class History:
                 n = 0
 
                 def flush():
+                    """Write the finished bucket's averages to the output."""
                     out["t"].append(cur_key)
                     for k in range(1, nf):
                         out[FIELDS[k]].append(acc[k] / n)
@@ -260,6 +276,7 @@ class History:
         return out
 
     def save(self, path):
+        """Write all samples to `path`, atomically, as gzipped JSON."""
         with self.lock:
             data = {"fields": FIELDS, "rows": []}
             for li in range(self.count):
@@ -271,6 +288,7 @@ class History:
         os.replace(tmp, path)
 
     def load(self, path, retention):
+        """Read samples newer than `retention` seconds from `path`; return how many were kept."""
         try:
             with gzip.open(path, "rt") as f:
                 data = json.load(f)
@@ -293,7 +311,9 @@ class History:
 # --------------------------------------------------------------------------- #
 
 class Sampler(threading.Thread):
+    """Background thread that records one sample every INTERVAL seconds."""
     def __init__(self, history, scan_root):
+        """Remember where to store samples and find the interfaces and disks to watch."""
         super().__init__(daemon=True)
         self.h = history
         self.root = scan_root
@@ -302,6 +322,7 @@ class Sampler(threading.Thread):
         self.stop_evt = threading.Event()
 
     def run(self):
+        """Sample forever: turn the change in each kernel counter into a rate and store it."""
         prev_cpu = read_cpu()
         prev_net = read_net(self.ifaces)
         prev_disk = read_disks(self.devs)
@@ -384,7 +405,9 @@ class Sampler(threading.Thread):
 # --------------------------------------------------------------------------- #
 
 class Scanner:
+    """Measures every file on one filesystem and keeps the result as a pruned size tree."""
     def __init__(self, root, state_dir, max_nodes):
+        """Set up the scanner and reload the last finished scan from disk, if there is one."""
         self.root = root
         self.state_path = os.path.join(state_dir, "scan.json.gz") if state_dir else None
         self.max_nodes = max_nodes
@@ -403,6 +426,7 @@ class Scanner:
                 self.result_gz = None
 
     def start(self):
+        """Start a scan in the background; return False if one is already running."""
         with self.lock:
             if self.running:
                 return False
@@ -416,9 +440,11 @@ class Scanner:
         return True
 
     def status(self):
+        """Return whether a scan is running, its progress, and facts about the last result."""
         return {"running": self.running, "progress": self.progress, "last": self.result_meta}
 
     def _run(self):
+        """Thread body: scan the root, then compress, publish and save the result."""
         try:
             # lower this thread's CPU priority (Linux allows per-thread nice)
             try:
@@ -461,6 +487,7 @@ class Scanner:
             self.running = False
 
     def _scan(self, path):
+        """Recursively measure `path`; return (bytes, file count, child nodes)."""
         total = files = 0
         kids = []
         small_s = small_n = 0
@@ -515,13 +542,17 @@ class Scanner:
 # --------------------------------------------------------------------------- #
 
 def make_handler(app):
+    """Build the HTTP handler class, bound to `app`."""
     class Handler(BaseHTTPRequestHandler):
+        """Serves the page and the JSON API."""
         server_version = "sysdash/1.0"
 
         def log_message(self, fmt, *args):
+            """Silence the default per-request logging."""
             pass  # Apache already logs requests
 
         def _send(self, code, body, ctype="application/json", gz=False):
+            """Send a complete response, gzipping or unzipping the body to suit the client."""
             if isinstance(body, str):
                 body = body.encode()
             accepts_gz = "gzip" in self.headers.get("Accept-Encoding", "")
@@ -540,9 +571,11 @@ def make_handler(app):
             self.wfile.write(body)
 
         def _json(self, obj, code=200):
+            """Send `obj` as compact JSON."""
             self._send(code, json.dumps(obj, separators=(",", ":")))
 
         def do_GET(self):
+            """Handle GET: the page, live stats, history, and scan results."""
             u = urlparse(self.path)
             q = parse_qs(u.query)
             p = u.path.rstrip("/") or "/"
@@ -580,6 +613,7 @@ def make_handler(app):
                 self._json({"error": "not found"}, 404)
 
         def do_POST(self):
+            """Handle POST /api/scan: start a rescan."""
             p = urlparse(self.path).path.rstrip("/")
             if p == "/api/scan":
                 meta = app.scanner.result_meta
@@ -593,10 +627,12 @@ def make_handler(app):
 
 
 class App:
+    """Plain holder for the objects the HTTP handler needs."""
     pass
 
 
 def main():
+    """Parse options, start the sampler, scanner and web server, and run until stopped."""
     ap = argparse.ArgumentParser(description="sysdash system dashboard backend")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
@@ -633,6 +669,7 @@ def main():
     sampler.start()
 
     def housekeeping():
+        """Thread body: save history every 5 minutes and start scans when they are due."""
         last_save = time.time()
         while True:
             time.sleep(15)
@@ -656,6 +693,7 @@ def main():
     srv.daemon_threads = True
 
     def shutdown(*_):
+        """Signal handler: save history, then stop the web server."""
         if hist_path:
             try:
                 app.history.save(hist_path)

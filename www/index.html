@@ -173,10 +173,14 @@ footer { color: var(--text-muted); font-size: 12px; margin: 14px 0 4px; }
 <script>
 "use strict";
 // ------------------------------------------------------------------ helpers
+// Shorthand for getElementById.
 const $ = (id) => document.getElementById(id);
+// Current value of a CSS variable, so canvas drawing follows the theme.
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+// Color of chart series slot n (1-8).
 const SERIES = (n) => css("--series-" + n);
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
+// 1536 -> "1.50 KB". Without `digits`, keeps about three significant figures.
 function fmtBytes(b, digits) {
   if (b == null || !isFinite(b)) return "–";
   let i = 0, v = Math.abs(b);
@@ -184,44 +188,56 @@ function fmtBytes(b, digits) {
   const d = digits != null ? digits : (v >= 100 || i === 0 ? 0 : v >= 10 ? 1 : 2);
   return (b < 0 ? "-" : "") + v.toFixed(d) + " " + UNITS[i];
 }
+// Bytes per second, e.g. "1.50 KB/s".
 const fmtRate = (b) => fmtBytes(b) + "/s";
+// Percentage; without `d`, one decimal below 10% and none above.
 const fmtPct = (p, d) => (p == null || !isFinite(p) ? "–" : p.toFixed(d == null ? (p < 10 ? 1 : 0) : d) + "%");
+// Zero-pad to two digits.
 const pad2 = (n) => String(n).padStart(2, "0");
+// Unix time -> local "HH:MM" or "HH:MM:SS".
 function fmtClock(t, withSec) {
   const d = new Date(t * 1000);
   return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + (withSec ? ":" + pad2(d.getSeconds()) : "");
 }
+// Seconds -> "3d 04:05:06".
 function fmtUptime(s) {
   s = Math.floor(s);
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
   return (d ? d + "d " : "") + pad2(h) + ":" + pad2(m) + ":" + pad2(x);
 }
+// Seconds -> rough age, e.g. "12 min ago".
 function fmtAgo(sec) {
   if (sec < 90) return Math.round(sec) + " s ago";
   if (sec < 5400) return Math.round(sec / 60) + " min ago";
   if (sec < 172800) return (sec / 3600).toFixed(1) + " h ago";
   return Math.round(sec / 86400) + " days ago";
 }
+// Round up to a tidy axis step.
 function niceNum(x) {  // 1, 2, 2.5, 5, 10 x 10^n, rounding up
   if (x <= 0) return 1;
   const e = Math.pow(10, Math.floor(Math.log10(x))), f = x / e;
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e;
 }
+// Tidy top value for a bytes axis that starts at zero.
 function bytesCeil(max) {  // axis max = 4 round gridline steps, in binary units
   if (max <= 0) return 1024;
   let u = 1;
   while (max / 4 / u >= 1024) u *= 1024;
   return niceNum(max / 4 / u) * u * 4;
 }
+// Fetch a URL and parse its JSON; throws on any HTTP error.
 async function getJSON(url, opts) {
   const r = await fetch(url, Object.assign({ cache: "no-store" }, opts));
   if (!r.ok) throw new Error(r.status + " " + url);
   return r.json();
 }
+// Read a saved setting; null if storage is empty or blocked.
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+// Save a setting; ignored if storage is blocked.
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
 // ------------------------------------------------------------------ theme
+// Restore the saved theme, wire up the toggle, and follow the system setting.
 (function () {
   const saved = lsGet("sysdash-theme");
   if (saved) document.documentElement.dataset.theme = saved;
@@ -237,7 +253,9 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 })();
 
 // ------------------------------------------------------------------ time chart
+// One card with a legend and a canvas time chart; `cfg` describes its series and axis.
 class TimeChart {
+  // Build the card inside `host` and attach the hover and touch handlers.
   constructor(host, cfg) {
     this.cfg = cfg;
     const card = document.createElement("div");
@@ -260,6 +278,7 @@ class TimeChart {
       return span;
     });
     new ResizeObserver(() => this.draw()).observe(this.box);
+    // Track the pointer so draw() can place the crosshair.
     const move = (e) => {
       const r = this.box.getBoundingClientRect();
       this.hoverX = e.clientX - r.left;
@@ -272,16 +291,19 @@ class TimeChart {
       if (this.hoverX != null && !this.box.contains(e.target)) { this.hoverX = null; this.draw(); }
     });
   }
+  // Set the data and visible time range, then redraw.
   setData(d, x0, x1, bucket, info) {
     this.d = d; this.x0 = x0; this.x1 = x1; this.bucket = bucket; this.info = info;
     this.draw();
   }
+  // Show the newest sample's values in the legend.
   setLegendValues(sample) {
     this.cfg.series.forEach((s, i) => {
       this.legendVals[i].querySelector(".sw").style.background = SERIES(s.slot);
       this.legendVals[i].querySelector("b").textContent = sample ? this.cfg.fmt(sample[s.key]) : "–";
     });
   }
+  // Draw everything: grid, axis labels, series, then crosshair and tooltip.
   draw() {
     const cv = this.canvas, dpr = window.devicePixelRatio || 1;
     const W = this.box.clientWidth, H = this.box.clientHeight;
@@ -322,7 +344,9 @@ class TimeChart {
       for (const v of tops) for (const x of v) if (x > hi) hi = x;
       yMax = cfg.bytes ? bytesCeil(hi * 1.05) : niceNum(Math.max(hi * 1.05, cfg.minMax || 1) / 4) * 4;
     }
+    // Time -> x pixel.
     const X = (tt) => L + (tt - this.x0) / (this.x1 - this.x0) * pw;
+    // Value -> y pixel.
     const Y = (v) => T + ph - (v - yMin) / (yMax - yMin) * ph;
 
     // grid + y labels
@@ -466,6 +490,7 @@ RANGES.forEach((r, idx) => {
   $("ranges").appendChild(b);
 });
 
+// Append newly fetched samples, replacing any that overlap.
 function mergeHistory(fresh) {
   if (!hist || !hist.t.length) { hist = fresh; return; }
   if (!fresh.t.length) return;
@@ -474,6 +499,7 @@ function mergeHistory(fresh) {
   while (cut > 0 && hist.t[cut - 1] >= first) cut--;
   for (const k in hist) hist[k] = hist[k].slice(0, cut).concat(fresh[k]);
 }
+// Drop samples that have scrolled off the left edge.
 function trimHistory(now) {
   if (!hist) return;
   const start = now - cur.range - cur.bucket;
@@ -482,6 +508,7 @@ function trimHistory(now) {
 }
 
 let busy = false, pending = false;
+// One update: fetch live stats and new history, then render. Never runs twice at once.
 async function tick() {
   if (busy) { pending = true; return; }
   busy = true; pending = false;
@@ -507,11 +534,13 @@ async function tick() {
     if (pending) tick();
   }
 }
+// Update the live/offline indicator.
 function setOnline(on) {
   offline = !on;
   $("status").classList.toggle("offline", !on);
   $("statustext").textContent = on ? "live" : "offline – retrying";
 }
+// Refresh the header, charts, tiles and footer from one live response.
 function render(live) {
   const s = live.sample;
   $("host").textContent = info.hostname;
@@ -541,12 +570,14 @@ function render(live) {
     (cur.bucket > 3 ? " (averaged per " + (cur.bucket >= 60 ? cur.bucket / 60 + " min" : cur.bucket + " s") + ")" : "") +
     " · last sample " + fmtClock(s.t, true);
 }
+// Set one tile's value, subtitle and meter.
 function setTile(id, value, sub, pct) {
   $("v-" + id).textContent = value;
   $("s-" + id).textContent = sub;
   const m = $("m-" + id);
   if (m) { m.style.width = Math.max(0, Math.min(100, pct)) + "%"; m.style.background = SERIES(1); }
 }
+// Escape text for use in HTML (file names can contain anything).
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 setInterval(() => {
@@ -561,6 +592,7 @@ const tm = { data: null, meta: null, view: [], leaves: [], dirs: [], extColor: n
 const tmCanvas = $("tm"), tmOver = $("tmo"), tmBox = $("tmbox");
 
 let scanLoading = false;
+// Download the newest disk scan and rebuild the map from it.
 async function loadScan() {
   if (scanLoading) return;
   scanLoading = true;
@@ -575,12 +607,14 @@ async function loadScan() {
   } catch (e) { /* retried on next tick */ }
   finally { scanLoading = false; }
 }
+// Show scan progress, and load the result when a newer one is ready.
 function maybeLoadScan(st) {
   renderScanMeta(st);
   if (st && st.last && st.last.finished !== tm.loadedAt && !st.running) loadScan();
   $("rescan").disabled = !!(st && st.running);
   if (st && st.running && !tm.data) $("tmempty").textContent = "Scanning… " + st.progress.files.toLocaleString() + " files, " + fmtBytes(st.progress.bytes);
 }
+// Show when the last scan ran, or how far the current one is.
 function renderScanMeta(st) {
   const el = $("scanmeta");
   if (st && st.running) { el.textContent = "scanning… " + st.progress.files.toLocaleString() + " files · " + fmtBytes(st.progress.bytes); return; }
@@ -596,6 +630,7 @@ $("rescan").onclick = async () => {
 };
 $("showfree").onchange = () => { layoutTreemap(); drawTreemap(); };
 
+// File extension used for coloring, or "" if it has no meaningful one.
 function extOf(name) {
   name = name.toLowerCase();
   if (/\.so(\.\d+)+$/.test(name)) return "so";          // libfoo.so.1.2
@@ -605,8 +640,10 @@ function extOf(name) {
   const e = name.slice(i + 1);
   return /^[a-z0-9_+]*[a-z][a-z0-9_+]*$/.test(e) ? e : "";
 }
+// Give the 8 largest file types a color each, and draw the legend.
 function computeExtColors() {
   const sums = new Map();
+  // Add up the bytes per extension.
   (function walk(n) {
     if (n.c) { for (const k of n.c) walk(k); return; }
     if (n.o) return;
@@ -618,6 +655,7 @@ function computeExtColors() {
   tm.extSums = top;
   const leg = $("extleg");
   leg.innerHTML = "";
+  // Add one legend entry.
   const add = (color, label, size) => {
     const s = document.createElement("span");
     s.innerHTML = '<i class="sw" style="background:' + color + '"></i>' + esc(label) + ' <b class="num">' + esc(size) + "</b>";
@@ -628,6 +666,7 @@ function computeExtColors() {
   add(css("--tm-dir"), "folders too small to split", "");
   add(css("--tm-free"), "free space", "");
 }
+// Fill color for one block.
 function nodeColor(n) {
   if (n.free) return css("--tm-free");
   if (n.unacc) return css("--tm-unacc");
@@ -636,6 +675,7 @@ function nodeColor(n) {
   const slot = tm.extColor.get(extOf(n.n));
   return slot ? SERIES(slot) : css("--tm-other");
 }
+// The folder being viewed, with free space added at the top level.
 function viewRootNode() {
   const v = tm.view[tm.view.length - 1];
   if (tm.view.length > 1 || !$("showfree").checked || !tm.meta) return v;
@@ -645,13 +685,16 @@ function viewRootNode() {
   if (unacc > tm.meta.fs_used * 0.005) extra.push({ n: "Unaccounted (fs metadata, reserved blocks, unreadable)", s: unacc, unacc: 1 });
   return Object.assign({}, v, { c: v.c.concat(extra).sort((a, b) => b.s - a.s), s: v.s + extra.reduce((a, b) => a + b.s, 0), virt: true });
 }
+// Join a folder path and a name.
 function joinPath(base, name) { return base === "/" ? "/" + name : base.replace(/\/$/, "") + "/" + name; }
+// Full path of the folder being viewed.
 function viewPath() {
   let p = tm.data.n;
   for (let i = 1; i < tm.view.length; i++) p = joinPath(p, tm.view[i].n);
   return p;
 }
 
+// Squarified treemap: split the rectangle among `items` (biggest first), keeping blocks near square.
 function squarify(items, x, y, w, h, place) {
   let i = 0;
   while (i < items.length) {
@@ -677,11 +720,13 @@ function squarify(items, x, y, w, h, place) {
   }
 }
 const HEADER = 15;
+// Work out the rectangle of every file and folder in the current view.
 function layoutTreemap() {
   tm.leaves = []; tm.dirs = [];
   if (!tm.data) return;
   const W = tmBox.clientWidth, H = tmBox.clientHeight;
   const root = viewRootNode(), base = viewPath();
+  // Place one node, then its children inside it.
   (function layout(node, x, y, w, h, depth, path, parent) {
     const rec = { x, y, w, h, node, depth, path, parent };
     if (node.c && node.c.length && w >= 3 && h >= 3) {
@@ -702,6 +747,7 @@ function layoutTreemap() {
     } else tm.leaves.push(rec);
   })(root, 0, 0, W, H, 0, base, null);
 }
+// Fill a block with cushion shading.
 function shade(ctx, r, color) {
   ctx.fillStyle = color;
   ctx.fillRect(r.x, r.y, r.w, r.h);
@@ -714,6 +760,7 @@ function shade(ctx, r, color) {
   ctx.fillStyle = g;
   ctx.fillRect(r.x, r.y, r.w, r.h);
 }
+// Match a canvas to its box and the screen density, clear it, and return its context.
 function sizeCanvas(cv, ctxOnly) {
   const dpr = window.devicePixelRatio || 1, W = tmBox.clientWidth, H = tmBox.clientHeight;
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
@@ -722,12 +769,14 @@ function sizeCanvas(cv, ctxOnly) {
   ctx.clearRect(0, 0, W, H);
   return ctx;
 }
+// Shorten text with an ellipsis to fit maxW pixels.
 function clipText(ctx, text, maxW) {
   if (ctx.measureText(text).width <= maxW) return text;
   let lo = 0, hi = text.length;
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ctx.measureText(text.slice(0, m) + "…").width <= maxW) lo = m; else hi = m - 1; }
   return lo ? text.slice(0, lo) + "…" : "";
 }
+// Paint the map: folder frames, then blocks, then labels.
 function drawTreemap() {
   const ctx = sizeCanvas(tmCanvas);
   if (!tm.data) return;
@@ -774,6 +823,7 @@ function drawTreemap() {
   }
   drawOverlay();
 }
+// Outline the hovered or selected block and the folders that contain it.
 function drawOverlay() {
   const ctx = sizeCanvas(tmOver);
   const r = tm.hover || tm.sel;
@@ -783,6 +833,7 @@ function drawOverlay() {
   ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 2;
   ctx.strokeRect(r.x + 1, r.y + 1, Math.max(0, r.w - 2), Math.max(0, r.h - 2));
 }
+// The block or folder header under the pointer, or null.
 function hitTest(e) {
   const b = tmBox.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
   for (const r of tm.leaves) if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return r;
@@ -800,6 +851,7 @@ function zoomTarget(r) {
   while (a && a.depth > 1) a = a.parent;
   return a && a.node.c ? a : null;
 }
+// Open a folder in the map.
 function zoomTo(rec) {
   if (!rec) return;
   const chain = [];
@@ -808,6 +860,7 @@ function zoomTo(rec) {
   tm.sel = tm.hover = null;
   layoutTreemap(); drawTreemap(); renderCrumbs(); renderInfo(null);
 }
+// Rebuild the clickable folder path.
 function renderCrumbs() {
   const el = $("crumbs"); el.innerHTML = "";
   tm.view.forEach((n, i) => {
@@ -818,6 +871,7 @@ function renderCrumbs() {
     el.appendChild(a);
   });
 }
+// Draw the used/free bar above the map.
 function renderUsage() {
   const m = tm.meta, el = $("usage");
   el.innerHTML = "";
@@ -828,6 +882,7 @@ function renderUsage() {
   el.appendChild(used);
   el.title = fmtBytes(m.fs_used) + " used · " + fmtBytes(m.fs_avail) + " free (of " + fmtBytes(m.fs_total) + ")";
 }
+// Show the details of one block, or the hint when there is none.
 function renderInfo(r) {
   const el = $("tminfo");
   if (!r) { el.innerHTML = '<span class="muted">Hover or tap a block for details. Double-click (or use the button) to zoom into a folder.</span>'; return; }
@@ -852,6 +907,7 @@ tmBox.addEventListener("dblclick", (e) => { if (tm.data) zoomTo(zoomTarget(hitTe
 let tmResize = 0;
 new ResizeObserver(() => { clearTimeout(tmResize); tmResize = setTimeout(() => { layoutTreemap(); drawTreemap(); }, 120); }).observe(tmBox);
 
+// Repaint everything after a theme change.
 function redrawAll() {
   requestAnimationFrame(() => {
     for (const c of charts) { c.draw(); c.setLegendValues(lastLive && lastLive.sample); }
